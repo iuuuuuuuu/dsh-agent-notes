@@ -10,12 +10,13 @@
  */
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 
 import { buildPlan, resolveLayout } from './configure-notes-gate.mjs';
+import { inspectProjectSkillCopy, syncProjectSkillCopy } from '../lib/project-skill.js';
 
 const ROOT = join(import.meta.dirname, '..');
 const NODE = process.execPath;
@@ -254,5 +255,113 @@ test('被跳过的文件必须在输出里逐条出现（否则 --check 的「�
       '--check 必须说明「有文件按规则未被检查」，不能只说已是最新');
   } finally {
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('双入口：配置后预览无改动；重复应用不重写，项目门禁保留格式补丁', () => {
+  const dir = fixture();
+  try {
+    const configure = (...args) => spawnSync(NODE, [join(ROOT, 'tools', 'configure-notes-gate.mjs'),
+      '--root', dir, ...args], { encoding: 'utf8', windowsHide: true });
+    const first = configure();
+    assert.equal(first.status, 0, first.stderr);
+    const skill = join(dir, '.agents', 'skills', 'agent-notes');
+    const format = join(skill, 'scripts', 'verify-agent-note-format.ts');
+    const patched = readFileSync(format, 'utf8');
+    assert.match(patched, /blankInlineCode/);
+    assert.equal(inspectProjectSkillCopy(dir).behind, false);
+    assert.deepEqual(syncProjectSkillCopy(dir, { dryRun: true }).written, []);
+    assert.deepEqual(syncProjectSkillCopy(dir).written, []);
+    assert.equal(readFileSync(format, 'utf8'), patched);
+    const second = configure();
+    assert.equal(second.status, 0, second.stderr);
+    assert.match(second.stdout, /已写入 0 个文件/);
+    const forks = ['SKILL.md', 'assets/agent-notes-board.html', 'references/verification.md', 'templates/proposed.md'];
+    for (const rel of forks) writeFileSync(join(skill, rel), `保留：${rel}`);
+    const local = configure('--force-vendored');
+    assert.equal(local.status, 0, local.stderr);
+    assert.match(local.stdout, /跳过 4/);
+    for (const rel of forks) assert.equal(readFileSync(join(skill, rel), 'utf8'), `保留：${rel}`);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('双入口：旧技能名、Claude 和 notes-scripts 不新建第二份，子目录继承所在仓库', () => {
+  for (const rel of ['.agents/skills/write-notes-like-deepseek', '.claude/skills/agent-notes',
+    '.claude/skills/write-notes-like-deepseek', '.agents/notes-scripts']) {
+    const dir = fixture();
+    try {
+      const target = join(dir, rel);
+      const legacy = rel.endsWith('notes-scripts');
+      const script = join(legacy ? target : join(target, 'scripts'), 'verify-agent-note-format.ts');
+      mkdirSync(target, { recursive: true });
+      if (!legacy) writeFileSync(join(target, 'SKILL.md'), '---\nname: write-notes-like-deepseek\n---\n项目正文\n');
+      const apply = spawnSync(NODE, [join(ROOT, 'tools', 'configure-notes-gate.mjs'), '--root', dir],
+        { encoding: 'utf8', windowsHide: true });
+      assert.equal(apply.status, 0, apply.stderr);
+      assert.match(readFileSync(script, 'utf8'), /blankInlineCode/);
+      const child = join(dir, 'src');
+      mkdirSync(child);
+      const before = inspectProjectSkillCopy(child);
+      assert.equal(before.present, true, rel);
+      assert.deepEqual(before.protected, legacy ? [] : ['SKILL.md']);
+      assert.deepEqual(syncProjectSkillCopy(child, { dryRun: true }).written, []);
+      rmSync(script);
+      const applied = syncProjectSkillCopy(child);
+      assert.deepEqual(applied.written, [`${legacy ? 'notes-scripts' : 'scripts'}/verify-agent-note-format.ts`]);
+      assert.match(readFileSync(script, 'utf8'), /blankInlineCode/);
+      assert.equal(existsSync(join(dir, '.agents', 'skills', 'agent-notes')), false);
+      assert.equal(existsSync(join(dir, '.agents', 'SKILL.md')), false);
+      assert.deepEqual(syncProjectSkillCopy(child).written, []);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  }
+});
+
+test('隔离安装包：自更新标记不下发，补丁锚点失效时配置失败且不写半套文件', () => {
+  const dir = fixture();
+  try {
+    const pkg = join(dir, 'bundle');
+    const source = join(pkg, 'skills', 'agent-notes');
+    const target = join(dir, '.agents', 'skills', 'agent-notes');
+    mkdirSync(join(pkg, 'skills'), { recursive: true });
+    cpSync(SOURCE_SKILL, source, { recursive: true });
+    for (const file of ['tools/configure-notes-gate.mjs', 'lib/skill-plan.js', 'lib/skill.js', 'lib/vendored-patch.js']) {
+      const dest = join(pkg, file);
+      mkdirSync(dirname(dest), { recursive: true });
+      cpSync(join(ROOT, file), dest);
+    }
+    writeFileSync(join(pkg, 'package.json'), JSON.stringify({ type: 'module' }));
+    writeFileSync(join(source, '.synced-version'), 'local-version');
+    const run = () => spawnSync(NODE, [join(pkg, 'tools', 'configure-notes-gate.mjs'), '--root', dir],
+      { encoding: 'utf8', windowsHide: true });
+    const first = run();
+    assert.equal(first.status, 0, first.stderr);
+    assert.equal(existsSync(join(target, '.synced-version')), false);
+    const format = 'scripts/verify-agent-note-format.ts';
+    const patched = readFileSync(join(target, format), 'utf8');
+    rmSync(join(target, 'SKILL.md'));
+    writeFileSync(join(source, format), '// 上游改动，已无原锚点');
+    const failed = run();
+    assert.equal(failed.status, 2);
+    assert.match(failed.stderr, /补丁未命中/);
+    assert.equal(existsSync(join(target, 'SKILL.md')), false, '整个计划验证完成前不得补写');
+    assert.equal(readFileSync(join(target, format), 'utf8'), patched);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('同步不沿目录链接把配套写到目标项目以外', () => {
+  const dir = fixture();
+  const outside = fixture();
+  try {
+    const skill = join(dir, '.agents', 'skills', 'agent-notes');
+    mkdirSync(skill, { recursive: true });
+    writeFileSync(join(skill, 'SKILL.md'), '# local');
+    symlinkSync(outside, join(skill, 'templates'), 'junction');
+    assert.throws(() => syncProjectSkillCopy(dir), /拒绝同步/);
+    assert.throws(() => buildPlan(dir, { forceVendored: true }), /拒绝同步/);
+    assert.equal(existsSync(join(outside, 'proposed.md')), false);
+    assert.equal(existsSync(join(skill, 'scripts')), false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(outside, { recursive: true, force: true });
   }
 });

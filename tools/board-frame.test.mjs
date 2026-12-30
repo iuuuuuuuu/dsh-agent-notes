@@ -2,11 +2,14 @@
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import { createServer } from 'node:http';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { test } from 'node:test';
 import { chromium } from 'playwright-core';
 import { findBrowser } from './find-browser.mjs';
 import { DRAWER_PATCH_JS } from '../lib/board-responsive.js';
+import { registerBoardRoutes } from '../lib/board-route.js';
 
 const SOURCE = readFileSync(new URL('../src/client.js', import.meta.url), 'utf8');
 const RETURN = "return { name: NS, inject: ['slots'], apply: apply };";
@@ -17,8 +20,30 @@ test('board frame: 真实浏览器区分空文档与已渲染看板，恢复后�
   const executablePath = findBrowser().path ?? chromium.executablePath();
   assert.ok(existsSync(executablePath), '必须安装真实 Chromium：npx playwright-core install chromium，或设置 CHROME_PATH');
   const requests = [];
+  const dir = mkdtempSync(join(tmpdir(), 'an-live-frame-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const roots = ['current', 'other & tree'].map(name => join(dir, name, '.agents', 'notes'));
+  const id = 'implemented/feature/2026-12-31-live.md';
+  const write = (root, title, path = id) => {
+    mkdirSync(join(root, 'implemented', 'feature'), { recursive: true });
+    writeFileSync(join(root, path), `# Agent Note: ${title}\n\nStatus: implemented\n\n## Problem\n${title}`);
+  };
+  write(roots[0], '内联版本');
+  write(roots[1], '同路径副本');
+  write(roots[1], '其他笔记', 'implemented/feature/2026-12-30-second.md');
+  let board, offline = false;
+  registerBoardRoutes({ inject(_, mount) { mount({ webServer: { register(route) { board = route.handler; } } }); } }, {
+    notesRootFor: () => offline ? undefined : roots
+  });
   const server = createServer((req, res) => {
     const url = new URL(req.url, 'http://localhost');
+    if (url.searchParams.get('session') === 'live') {
+      res.setHeader('content-security-policy', "style-src 'self' 'unsafe-inline'; font-src 'self'");
+      board(req, res);
+      /* 发送首屏后、首轮 /data 前修改，不能把首轮新指纹当成已应用。 */
+      if (url.pathname === '/agent-notes/ui') write(roots[0], '首刷版本');
+      return;
+    }
     requests.push({ path: url.pathname, session: url.searchParams.get('session'), cwd: url.searchParams.get('cwd') });
     if (url.pathname.endsWith('/parent')) { res.writeHead(200, { 'content-type': 'text/html' }); res.end('<!doctype html><html><head></head><body></body></html>'); return; }
     if (url.pathname.endsWith('/data')) {
@@ -97,6 +122,7 @@ test('board frame: 真实浏览器区分空文档与已渲染看板，恢复后�
       try {
         await start();
         await page.waitForFunction(() => phases.includes('ready'));
+        await page.waitForFunction(() => frame.contentWindow.__agentNotesLive?.revision === 'fixture');
         const actual = await page.evaluate(() => ({
           url: frame.contentDocument.URL, base: frame.contentDocument.baseURI,
           count: frame.contentWindow.__INLINE_DATA__.length,
@@ -119,6 +145,49 @@ test('board frame: 真实浏览器区分空文档与已渲染看板，恢复后�
         const dataRequest = requests.find(r => r.path === '/nested/dsh/agent-notes/data' && r.session === 'blank');
         assert.equal(dataRequest?.cwd, '/repo with spaces/中文', 'srcdoc 不能把 /data 错指向 about: 或丢掉 cwd');
         await page.evaluate(() => stop());
+      } finally { await page.close(); }
+    });
+    await t.test('真实看板：首刷变更、来源标识、隐藏停表、失败恢复与抽屉换源', async () => {
+      const { page } = await setup('live');
+      try {
+        await page.evaluate(() => { frame.src = '/agent-notes/ui?session=live'; });
+        await page.waitForFunction(() => frame.contentWindow.__agentNotesLive?.applied === 1);
+        const snapshot = () => page.evaluate(() => ({
+          ...frame.contentWindow.__agentNotesLive,
+          status: frame.contentDocument.getElementById('an-live-status').textContent,
+          labels: [...frame.contentDocument.querySelectorAll('.an-source')].map(el => el.textContent),
+          title: frame.contentDocument.getElementById('dr-headline').textContent,
+          source: frame.contentDocument.getElementById('an-drawer-source').textContent
+        }));
+        const first = await snapshot();
+        assert.match(first.status, /已同步.*当前工作树 1.*其他工作树 1.*同路径多版本 1/);
+        assert.deepEqual(first.labels, ['当前工作树 · 另有 1 个同路径版本', '其他工作树']);
+        await page.evaluate(id => frame.contentWindow.openConsole(id), id);
+        const opened = await snapshot();
+        assert.equal(opened.title, '首刷版本');
+        assert.ok(opened.source.includes(roots[0]) && opened.source.includes(roots[1]));
+        await page.evaluate(() => { frame.style.display = 'none'; });
+        await page.waitForFunction(() => frame.contentWindow.__agentNotesLive.phase === 'paused');
+        const paused = await snapshot();
+        await page.evaluate(() => frame.contentWindow.dispatchEvent(new Event('focus')));
+        assert.equal((await snapshot()).polls, paused.polls);
+        rmSync(join(roots[0], id));
+        offline = true;
+        await page.evaluate(() => { frame.style.display = ''; });
+        await page.waitForFunction(() => frame.contentWindow.__agentNotesLive.phase === 'error');
+        assert.equal((await snapshot()).revision, first.revision);
+        offline = false;
+        await page.evaluate(() => frame.contentWindow.dispatchEvent(new Event('focus')));
+        await page.waitForFunction(() => frame.contentWindow.__agentNotesLive.applied === 2);
+        const updated = await snapshot();
+        assert.equal(updated.error, null);
+        assert.equal(updated.title, '同路径副本');
+        assert.ok(updated.source.includes('其他工作树') && !updated.source.includes(roots[0]));
+        assert.match(updated.status, /当前工作树 0.*其他工作树 2/);
+        assert.doesNotMatch(updated.status, /多版本/);
+        await page.evaluate(() => frame.contentWindow.dispatchEvent(new Event('focus')));
+        await page.waitForFunction(last => frame.contentWindow.__agentNotesLive.lastSuccess > last, updated.lastSuccess);
+        assert.equal((await snapshot()).applied, 2, '同指纹必须不重绘');
       } finally { await page.close(); }
     });
     await t.test('HTTP 失败与空 HTML 只报错误，不冒充 ready 或无限恢复', async () => {

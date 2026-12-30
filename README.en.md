@@ -19,40 +19,14 @@ This plugin makes the rules **hard to walk around**: same repository as the code
 
 ## Install
 
-```sh
-# From a local directory (during development)
-dsh plugin add --profile <your-profile> /path/to/dsh-agent-notes
+In DSH plugin management, add this repository as a local directory or use the GitHub source:
 
-# Or from GitHub
-dsh plugin add --profile <your-profile> github:iuuuuuuuu/dsh-agent-notes
+```
+github:iuuuuuuuu/dsh-agent-notes
 ```
 
-> **`plugin add` writes the dependency but does NOT enable the plugin.** Verified
-> behavior: it records the package name in `profiles/<profile>/package.json`
-> `dependencies`, but leaves `dsh.profile.bundles` untouched — and DSH loads
-> plugins **layer by layer from `bundles`** (each layer reads that package's own
-> `cordis.patch.yml`). So after `add` alone the plugin is installed but never
-> runs, and `--dump-config` won't show it.
->
-> Add the package name to `bundles` yourself:
->
-> ```jsonc
-> // $DSH_HOME/profiles/<your-profile>/package.json
-> "dsh": {
->   "profile": {
->     "bundles": [
->       "@deepseek-ai/dsh-base",
->       "@deepseek-ai/dsh-web-app",
->       "dsh-agent-notes"        // ← add this line
->     ]
->   }
-> }
-> ```
->
-> Then **restart DSH**. To confirm it actually loaded, `dsh --profile <your-profile> --dump-config`
-> should contain `# == dsh-agent-notes` and `- id: agent-notes`. Present in
-> dependencies but absent from `bundles` produces **no startup error** while the
-> plugin silently does nothing — the easiest step to get wrong.
+Check that `@iuuuuuuuu/agent-notes` is enabled. After any restart requested by the host,
+run `/agent-notes status` to verify registration and the target repository. No manual profile edit is needed.
 
 ## Usage
 
@@ -65,33 +39,17 @@ dsh plugin add --profile <your-profile> github:iuuuuuuuu/dsh-agent-notes
 /agent-notes gate            Run the real gates (also: gate tree / gate format / gate archived)
 ```
 
-### Off by default
+### Session controls
 
-After installing, **both new and existing sessions start with the policy off** —
-turn it on when you need it (click the chip, or `/agent-notes on`). Installing the
-plugin therefore never silently changes the behavior of sessions you already have.
-
-To enable it everywhere, either:
+The skill and policy are available by default. There is no composer button. Use `/agent-notes off`
+to disable the policy for one session. Overrides win over global settings; `reset` restores inheritance.
 
 ```
-/agent-notes on --global        # change the global default at runtime, persisted
+/agent-notes off --global
+/agent-notes on --global
 ```
 
-or set `enabled: true` in the plugin config (only for the profile that carries it).
-
-A session override wins over the global default: once you turn a session off, later
-global changes won't affect it.
-
-### On by default, no toggle button
-
-**Installed means on**: the plugin ships the note skill and the session policy
-enabled, with nothing to click first.
-
-> As of 2026-11-12 the "● Agent notes" chip in the composer is **gone**. It turned
-> "does this repo use notes?" into a per-session chore, when most of the time that
-> is a fact about the repository, not a choice the user makes each session. You can
-> still turn it off: plugin config `enabled: false`, or `/agent-notes off` in a
-> session.
+### The board follows the repository
 
 **The Notes tab appears automatically** when the project has the matching skill or
 the board finds at least one standalone decision note. An empty `.agents/notes`
@@ -151,20 +109,10 @@ Once enabled, the model also gains:
 
 ### Which repository the tools act on
 
-`agent_notes_gate` and `agent_notes_status` default to **the current session's
-repository root** (from the session header's `cwd`, walking up to the directory
-containing `.git`). Pass `cwd` explicitly to override.
-
-**When the session has no working directory they fail loudly** — `passed: false`
-with `reason: "NO_SESSION_CWD"` — instead of falling back to the process working
-directory. That fallback is deliberately avoided: the DSH process cwd is **DSH's
-own installation directory**, which usually also has `.agents/notes` (DSH's own
-development notes). Falling back there would really run and really return green —
-while testing a completely different repository. That is a fake green, so we
-refuse to produce it.
-
-> So: if your session was created without a workspace, pass an explicit `cwd`
-> when running the gates.
+Commands and tools use the session’s current directory and the nearest enclosing Git root.
+Gates and counts cover the active checkout; the board can merge other worktrees. Same-directory
+references use full note identities. `agent_notes_gate` accepts an explicit `cwd`. A missing directory
+never selects the host process directory, and remote sessions do not run on the local host.
 
 ### The target repository need not be a Node project
 
@@ -216,25 +164,15 @@ The class set is closed (six): `feature`, `bug-fix`, `simplification`, `architec
 ## Gates: the exit code is the verdict
 
 ```sh
-node skills/agent-notes/scripts/verify-agent-note-tree.ts       # layout / class / filename / relative links
-node skills/agent-notes/scripts/verify-agent-note-format.ts     # header / required sections / alternatives / no proposal titles
-node skills/agent-notes/scripts/verify-archived-agent-notes.ts  # archive seals are append-only
+npm run notes:gate
+npm run notes:coverage
+npm run notes:supersession
 ```
 
-These gates are **proven to actually fail** by fault injection (see below). The plugin exposes the capability to the model, but **enforcement belongs in the host repository's CI**:
-
-```yaml
-# .github/workflows/verify-notes.yml (template: skills/agent-notes/templates/verify-notes.yml)
-- run: node skills/agent-notes/scripts/verify-agent-note-*.ts
-```
-
-> ⚠️ **Copying those two lines gives you a permanently green gate.** All three scripts `exit 0`
-> on an **empty set** and print `ok: 0 note(s) verified` — CI stays green when the notes tree
-> does not exist at all. They answer "are the existing notes compliant?", never "are there any
-> notes?". Either add your own "at least one note" precondition to CI, or reuse this repo's
-> `tools/verify-notes.mjs`: the `lib/notes.js` it calls classifies an empty tree as
-> `NO_NOTES_TREE` / `NO_NOTES_YET`, and that behaviour is held by regression tests and fault
-> injection.
+The first checks for a nonempty tree, format, and archive seals. The others check coverage and new
+note relations in the index. Ordinary documents and self-links are not other decisions. Use
+`Independent: <reason>` only for an independent decision. Wire CI in each project; upstream scripts
+that check existing notes do not require a nonempty tree.
 
 ## Upstream merging
 
@@ -285,40 +223,19 @@ node --test tools/*.test.mjs && node tools/fault-injection.mjs
 
 ### The in-project copy: hint only, never modified behind your back (`/agent-notes sync-skill`)
 
-Besides the bundled one, **a project repo usually carries its own copy** at
-`.agents/skills/agent-notes/` (git-tracked, used by that project's own CI gate). The
-self-update above **only manages the bundled copy**.
+Preview with `/agent-notes sync-skill`. Only use `--yes` after confirmation. Projects own their
+copies; bundled updates do not change them. Both setup paths preserve execution fixes and skip
+unknown local edits, extra files and the private plugin version marker. Review and merge conflicts
+by hand: a different file is not necessarily outdated.
 
-Why it does not touch the project copy automatically: that copy is part of the project
-repository. Rewriting it would
+#### Check which scripts the project actually uses
 
-- dirty the user's `git status` out of nowhere;
-- make local and CI run different versions of the verification scripts;
-- inject unexpected changes into the project repo.
-
-So the flow is **detect + hint + user confirmation**:
-
-1. When the switch is on, the plugin compares the project copy against the bundled one;
-   if it lags, a paragraph is appended to the injected policy that tells the model to
-   **ask the user first**, not to act on its own;
-2. On approval, run `/agent-notes sync-skill` — it prints a diff by default (preview);
-   add `--yes` to actually write;
-3. Files present only in the project are **never deleted** — they belong to the project.
-
-#### CI needs no separate sync
-
-The project CI chain is:
-
-```
-ci.yml → npm run verify-notes → tsx .agents/skills/agent-notes/scripts/*.ts
+```sh
+node tools/configure-notes-gate.mjs --root <project-directory> --dry-run
 ```
 
-`ci.yml` only says `npm run verify-notes` — **no version or file list**. So syncing the
-script directory updates exactly what CI executes; `ci.yml`, `package.json` and
-`.github/` need no changes.
-
-Those scripts have **zero external dependencies** — only `node:` builtins and mutual
-imports — so a version bump cannot introduce a new npm package.
+The setup utility follows existing layouts including legacy `.agents/notes-scripts/`. After syncing,
+run the project’s own CI entry point.
 
 ### The bundled copy updates itself (async, never blocks startup)
 

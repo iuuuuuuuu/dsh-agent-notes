@@ -75,9 +75,10 @@ test('集成：工具与命令真注册，且形状符合宿主契约', () => {
 test('集成：/agent-notes 命令真驱动开关并落盘', async () => {
   const { dir, file } = tempState();
   try {
-    const { registered } = mount({ stateFile: file });
+    const agent = { id: 'sess-int-1' };
+    const sessions = new Map([[agent.id, { header: { cwd: dir } }]]);
+    const { registered } = mount({ stateFile: file, sessions });
     const command = registered.commands[0];
-    const agent = { id: 'sess-int-1', cwd: dir };
 
     // 初始应跟随兜底（开）。
     const initial = await command.handler({ agent, rawInput: '', signal: new AbortController().signal });
@@ -121,9 +122,12 @@ test('集成：/agent-notes 命令真驱动开关并落盘', async () => {
 test('集成：/agent-notes gate 真跑门禁，坏笔记必须让命令失败', async () => {
   const { dir, file } = tempState();
   try {
-    const { registered } = mount({ stateFile: file });
+    const agent = { id: 'sess-gate' };
+    const cwd = join(dir, 'src');
+    mkdirSync(cwd);
+    const sessions = new Map([[agent.id, { header: { cwd } }]]);
+    const { registered } = mount({ stateFile: file, sessions });
     const command = registered.commands[0];
-    const agent = { id: 'sess-gate', cwd: dir };
 
     // 先建一棵坏树：非法分类目录。
     const badDir = join(dir, '.agents', 'notes', 'implemented', 'refactor');

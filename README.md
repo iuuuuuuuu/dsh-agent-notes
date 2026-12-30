@@ -19,38 +19,14 @@
 
 ## 安装
 
-```sh
-# 从本地目录装进你的 profile（开发期）
-dsh plugin add --profile <你的profile> /path/to/dsh-agent-notes
+在 DSH 的插件管理中添加本地仓库目录，或使用以下 GitHub 来源：
 
-# 或从 GitHub
-dsh plugin add --profile <你的profile> github:iuuuuuuuu/dsh-agent-notes
+```
+github:iuuuuuuuu/dsh-agent-notes
 ```
 
-> **注意：`plugin add` 只写依赖，不会把插件加进启用列表。** 实测确认：它把
-> 包名写进 `profiles/<profile>/package.json` 的 `dependencies`，但
-> `dsh.profile.bundles` 里没有这一项 —— 而 DSH 是按 `bundles` **逐层加载**
-> 插件的（每层读该包自己的 `cordis.patch.yml`）。所以只 `add` 的话插件装了
-> 却不生效，`--dump-config` 里也看不到它。
->
-> 还需要手动把包名加进 `bundles`：
->
-> ```jsonc
-> // $DSH_HOME/profiles/<你的profile>/package.json
-> "dsh": {
->   "profile": {
->     "bundles": [
->       "@deepseek-ai/dsh-base",
->       "@deepseek-ai/dsh-web-app",
->       "dsh-agent-notes"        // ← 加这一行
->     ]
->   }
-> }
-> ```
->
-> 然后**重启 DSH**。验证是否真加载：`dsh --profile <你的profile> --dump-config`
-> 里应出现 `# == dsh-agent-notes` 与 `- id: agent-notes`。若只在依赖里而不在
-> `bundles` 里，启动日志不会有报错，插件却完全没跑 —— 这是最容易踩空的一步。
+确认启用的包名是 `@iuuuuuuuu/agent-notes`。按宿主提示重启后，在会话中执行
+`/agent-notes status` 确认注册及目标仓库；无需手改 profile。
 
 ## 用起来
 
@@ -63,28 +39,17 @@ dsh plugin add --profile <你的profile> github:iuuuuuuuu/dsh-agent-notes
 /agent-notes gate            跑真门禁（也可 gate tree / gate format / gate archived）
 ```
 
-### 默认是关闭的
+### 会话开关
 
-装好插件后，**新会话和旧会话默认都不启用**，需要时手动打开（点胶囊，或
-`/agent-notes on`）。这样装上插件不会悄悄改变任何既有会话的行为。
-
-想让所有会话默认开启，二选一：
+默认提供技能与规范，无输入区按钮。用 `/agent-notes off` 关闭当前会话的规范；
+单独设置优先于全局，`reset` 恢复跟随。
 
 ```
-/agent-notes on --global        # 运行时改全局默认，落盘持久化
+/agent-notes off --global
+/agent-notes on --global
 ```
 
-或在插件配置里写 `enabled: true`（仅在该配置生效的 profile 里）。
-
-会话级开关优先级高于全局：单独关掉某个会话后，改全局也不会影响它。
-
-### 默认生效，无开关按钮
-
-**装上就生效**：默认提供笔记技能与会话规范，不需要先点开关。
-
-> 2026-11-12 起输入区那枚「● 笔记规范」胶囊**已移除** ——「这个仓库用不用笔记」
-> 是仓库的事实，不该每会话手动确认。要关仍有两条路：`enabled: false`，或
-> `/agent-notes off`。
+### 看板跟随仓库
 
 **「笔记」tab 自动出现**：项目装了对应技能，或看板能找到至少一篇独立决策笔记。
 空的 `.agents/notes` 不算；会话中写入首篇后，无需重载即可显示。
@@ -132,15 +97,10 @@ dsh plugin add --profile <你的profile> github:iuuuuuuuu/dsh-agent-notes
 
 ### 工具作用于哪个仓库
 
-`agent_notes_gate` / `agent_notes_status` 默认作用于**当前会话的仓库根**
-（取自会话头的 `cwd`，向上找含 `.git` 的目录）。也可以显式传 `cwd` 覆盖。
-
-**会话拿不到工作目录时会明确失败**，返回 `passed: false` + `reason: "NO_SESSION_CWD"`，
-而不是退回进程当前目录。这一点是刻意的：DSH 进程的 cwd 是**它自己的安装目录**，
-那里往往也有 `.agents/notes`（DSH 自己的开发笔记），退回过去会真的跑通并返回
-绿 —— 但测的根本不是你的仓库，属于「假绿」。宁可报错。
-
-> 所以：如果你的会话是在没有工作区的状态下建的，跑门禁请显式传 `cwd`。
+工具和命令使用当前会话的工作目录，再向上找到最近的 Git 仓库根。
+校验和计数针对当前工作树，看板可合并其他工作树；同目录互引按完整笔记路径识别。
+`agent_notes_gate` 可显式传入 `cwd`。没有可信工作目录时不会使用宿主进程目录，
+远程会话不在本机执行。
 
 ### 目标仓库不必是 Node 项目
 
@@ -182,21 +142,14 @@ class 封闭集（六种，不可自造）：`feature`、`bug-fix`、`simplifica
 ## 门禁：以退出码为准
 
 ```sh
-node skills/agent-notes/scripts/verify-agent-note-tree.ts       # 目录/分类/文件名/相对链接
-node skills/agent-notes/scripts/verify-agent-note-format.ts     # 头部/必备小节/备选方案/禁提案标题
-node skills/agent-notes/scripts/verify-archived-agent-notes.ts  # 归档封印只增不改
+npm run notes:gate
+npm run notes:coverage
+npm run notes:supersession
 ```
 
-这些门禁**已被故障注入证明会真的变红**（见下）。插件把门禁能力交给模型，但**强制仍应放在宿主仓库的 CI**：
-
-```yaml
-# .github/workflows/verify-notes.yml（模板见 skills/agent-notes/templates/verify-notes.yml）
-- run: node skills/agent-notes/scripts/verify-agent-note-*.ts
-```
-
-> ⚠️ **照抄上面两行会得到一条恒绿门禁。** 三个脚本在**空集合**上都 `exit 0`，只回答
-> 「已有笔记合不合规」，不回答「有没有笔记」。要么在自己 CI 里补一步「至少一篇」的前置
-> 判断，要么直接用 `tools/verify-notes.mjs`（空树报 `NO_NOTES_TREE`，有测试与故障注入守着）。
+第一项检查非空笔记树、格式与归档。后两项检查暂存区的变更覆盖和新增笔记关系。
+普通项目文档、自引用不等于另一篇决策；确实独立才写 `Independent: <原因>`。
+其他项目应在自己的 CI 配置这些检查，不要把仅校验已有文件的上游脚本当作非空检查。
 
 ## 上游合并
 
@@ -238,35 +191,17 @@ node --test tools/*.test.mjs && node tools/fault-injection.mjs
 
 ### 项目内副本：只提示，不擅自改（`/agent-notes sync-skill`）
 
-除了插件自带那份，**项目仓库里通常还有一份** `.agents/skills/agent-notes/`
-（被项目 git 跟踪，供项目自己的 CI 门禁使用）。插件自更新**只管自己那份**。
+`/agent-notes sync-skill` 预览项目配套，确认后才用 `--yes` 写入。项目副本由项目维护，
+不会随内置技能更新；两种配套入口保留执行期修正，跳过未知本地修改、额外文件及插件版本标记。
+遇到冲突需核对差异并手动合并，不能仅凭文件不同就判为旧版。
 
-为什么不去自动改项目那份：它属于项目仓库的正式内容。插件擅自改写会
+#### 核对项目实际使用的脚本
 
-- 让用户的 `git status` 突然变脏；
-- 让本地与 CI 跑不同版本的校验脚本；
-- 往项目仓库里注入意料之外的改动。
-
-所以这里是**检测 + 提示 + 用户确认**：
-
-1. 开关打开时，插件比对项目副本与内置版本；落后就在注入的规范末尾追加一段提示，
-   明确要求模型**先问用户**，而不是自己动手；
-2. 用户同意后跑 `/agent-notes sync-skill` —— 默认只打印差异（预览），
-   加 `--yes` 才真的落盘；
-3. 项目里多出来的文件（内置版本没有的）**不会被删除**，那是项目自己的东西。
-
-#### CI 不用单独同步
-
-项目 CI 的调用链是：
-
-```
-ci.yml → npm run verify-notes → tsx .agents/skills/agent-notes/scripts/*.ts
+```sh
+node tools/configure-notes-gate.mjs --root <项目目录> --dry-run
 ```
 
-`ci.yml` 里只写 `npm run verify-notes`，**不含版本号或文件清单**。所以同步脚本目录
-就等于更新了 CI 实际执行的校验逻辑，`ci.yml`、`package.json`、`.github/` 都不用改。
-
-这些脚本**零外部依赖**，只用 `node:` 内置模块，换版本不会引入新 npm 包。
+配套工具沿用项目现有布局，包括旧式 `.agents/notes-scripts/`。同步后在该项目运行自己的 CI 入口验证。
 
 ### 技能副本会自己更新（异步，不阻塞启动）
 

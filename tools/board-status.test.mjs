@@ -6,6 +6,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { registerBoardRoutes } from '../lib/board-route.js';
 import { mountHarness } from './harness.mjs';
 
 function writeNote(root) {
@@ -38,6 +39,7 @@ async function listen(t, dir, config = {}) {
     const response = await fetch(`http://127.0.0.1:${server.address().port}/agent-notes/${path}`);
     assert.equal(response.status, 200);
     assert.equal(response.headers.get('cache-control'), 'no-store');
+    if (response.headers.get('content-type').includes('text/html')) return response.text();
     return response.json();
   };
 }
@@ -76,4 +78,59 @@ test('status: 配置覆盖的笔记根与 board 一致，不因默认目录空�
   writeNote(notesRoot);
   assert.equal((await call('status?session=notes-session')).available, true);
   assert.equal((await call('board?session=notes-session')).total, 1);
+});
+
+test('data: 首屏基线、条件应答、旧客户端及正文非展示段落变更', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'an-live-revision-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const call = await listen(t, dir);
+  const notes = join(dir, 'notes-project', '.agents', 'notes');
+  const file = writeNote(notes);
+  const change = text => writeFileSync(file, '# Agent Note: 同名\n\nStatus: implemented\n\n## Problem\n示例\n\n## Verification\n' + text);
+  change('第一版');
+  const ui = await call('ui?session=notes-session');
+  const initial = ui.match(/window\.__agentNotesRevision = '([a-f0-9]{16})';/)[1];
+  const inline = JSON.parse(ui.match(/window\.__INLINE_DATA__ = (.+);\n<\/script>/)[1]);
+  assert.ok(inline[0].rawBody.includes('第一版'));
+  assert.equal(inline[0].sourceRoot, notes);
+  assert.equal(inline[0].currentWorktree, true);
+  const url = 'data?session=notes-session';
+  const older = await call(url);
+  assert.equal(older.revision, initial);
+  assert.equal(older.notes[0].rawBody.split('\n').length, 3);
+  assert.deepEqual(await call(url + '&revision=' + initial), { revision: initial, unchanged: true });
+  change('第二版');
+  const update = await call(url + '&revision=' + initial);
+  assert.notEqual(update.revision, initial, '全文在瘦身前计入指纹');
+  assert.deepEqual(update.notes, older.notes, '只改展示字段以外的内容，证明不是裁剪后的字段造成指纹差异');
+  rmSync(file);
+  const empty = await call(url + '&revision=' + update.revision);
+  assert.notEqual(empty.revision, update.revision);
+  assert.deepEqual(empty.notes, []);
+  assert.deepEqual(await call(url + '&revision=' + empty.revision), { revision: empty.revision, unchanged: true });
+});
+
+test('显式拒绝的会话不使用客户端本地 cwd，未加载会话仍可兜底', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'an-remote-board-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  writeNote(dir);
+  const server = createServer();
+  let fallbacks = 0;
+  registerBoardRoutes({ inject(_, mount) { mount({ webServer: { register({ handler }) { server.on('request', handler); } } }); } }, {
+    notesRootFor: id => id === 'remote' ? [] : undefined,
+    notesRootsForCwd: () => { fallbacks++; return [dir]; }
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => new Promise(resolve => { server.close(resolve); server.closeAllConnections(); }));
+  const base = `http://127.0.0.1:${server.address().port}/agent-notes/`;
+  for (const endpoint of ['ui', 'data', 'board', 'note']) {
+    const res = await fetch(base + endpoint + '?session=remote&cwd=' + encodeURIComponent(dir));
+    assert.equal(res.status, 409);
+    assert.match(await res.text(), /REMOTE_SESSION_CWD/);
+  }
+  assert.equal(fallbacks, 0);
+  const local = await fetch(base + 'data?session=loading&cwd=' + encodeURIComponent(dir));
+  assert.equal((await local.json()).notes.length, 1);
+  assert.equal(fallbacks, 1);
 });

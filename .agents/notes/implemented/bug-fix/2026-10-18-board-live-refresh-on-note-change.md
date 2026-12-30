@@ -42,15 +42,14 @@ if (window.__INLINE_DATA__ && window.__INLINE_DATA__.length) {
 
 在宿主注入层补一条轮询，用上游自己的入口重绘。
 
-**服务端**（`lib/board-route.js`）：新增 `GET /agent-notes/data`，只返回 `{ revision, notes }`。不返回 HTML 外壳 —— 页面每 4 秒拉一次，76KB 的外壳没必要重传。
+**服务端**（`lib/board-route.js`）：`GET /agent-notes/data` 默认返回 `{ revision, notes }`。已提供相同指纹的请求仅返回确认，见[完整快照协商](../feature/2026-12-31-board-revision.md)。
 
 `must`：`revision` 必须是**内容指纹**（`revisionOf()` 对渲染字段做 sha256），不能是「篇数」或「mtime」。只比篇数时改一篇内容察觉不到（正是本次的 bug）；只比 mtime 时部分编辑器保留 mtime 会漏掉。已由 `revision 只比篇数会漏掉内容修改` 这条测试钉住，它对 problem / decision / alternatives / consequences 四个字段**逐个**断言。
 
 **前端**（`lib/board-responsive.js` 的补丁脚本）：每 4 秒拉 `/data`，比对 `revision`，变了才调上游的 `ingestDataset(notes)`。
 
-`must`：首次拿到指纹**只记录不重绘** —— 页面刚由内联数据渲染过，同内容重绘纯属浪费，还可能打断用户操作。
-
-`must`：**加载后立刻要探一次**（IIFE 末尾直接 `poll()`）。这是实际踩过的坑：只等 4 秒周期的话，那一次请求拿到的已经是最新内容，而「首次只记录不重绘」会把这个变化直接吞掉 —— 表现为「轮询在跑（`polls` 在涨）但页面永远不更新」。这个 bug 很难从现象上分辨，是靠把 `polls` / `applied` 两个计数器暴露到 `window.__agentNotesLive` 才定位到的。
+`must`：首屏在内联数据旁带上指纹，可见后立即探测。首轮与其后每轮都只在指纹变化时重绘。
+旧版“第一次只记录”无法覆盖 HTML 返回到首次请求之间的修改，已由上述协商协议替代。
 
 `must`：端点 URL 由当前路径推导（把最后一段 `ui` 换成 `data`），**不能**直接 `location.pathname + 'data'` —— 那得到 `/agent-notes/uidata`，实测 404，轮询静默失效。
 

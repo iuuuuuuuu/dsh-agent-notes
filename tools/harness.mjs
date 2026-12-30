@@ -128,6 +128,7 @@ function mount(options) {
   if (options.sessions !== undefined) {
     services.sessions = { get(id) { return options.sessions.get(id); } };
   }
+  if (options.workingDirectory) services.workingDirectory = options.workingDirectory;
   if (options.withWebServer === true) {
     services.webServer = { register(route) { registered.routes.push(route); return () => {}; } };
   }

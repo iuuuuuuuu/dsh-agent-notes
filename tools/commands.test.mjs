@@ -15,7 +15,7 @@
  * 一个永远返回 success 的实现也能通过只看 kind 的断言。
  */
 import { strict as assert } from 'node:assert';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -33,7 +33,7 @@ const PACKAGE_ROOT = fileURLToPath(new URL('..', import.meta.url));
  * 只桩 DSH 的外壳（inject / effect / commands.register），
  * state 与 notes 用真实实现。
  *
- * @param {{enabled?: boolean, stateFile?: string, notesRoot?: string}} [options] 选项。
+ * @param {{enabled?: boolean, stateFile?: string, notesRoot?: string, noCwd?: boolean, workingDirectory?: any}} [options] 选项。
  * @returns {{handler: (inv: any) => Promise<any>, dir: string, state: any, cleanup: () => void}} 结果。
  */
 function mount(options = {}) {
@@ -43,7 +43,13 @@ function mount(options = {}) {
   const notes = createNotesService({}, options.notesRoot);
 
   const registered = [];
-  const ctx = {};
+  const session = { header: { cwd: options.noCwd ? undefined : dir } };
+  const sessions = new Map([['agent-1', session]]);
+  const ctx = { get(name) {
+    if (name === 'sessions') return sessions;
+    if (name === 'workingDirectory') return options.workingDirectory;
+    return undefined;
+  } };
   ctx.inject = (deps, callback) => {
     /* 插件注入 ['commands']；把假服务给它。
        注意 `effect` 挂在 **subCtx** 上（`subCtx.effect(...)`），
@@ -87,15 +93,9 @@ function mount(options = {}) {
   };
 }
 
-/**
- * 造一个「像会话」的 invocation。
- *
- * @param {string} rawInput 原始输入。
- * @param {string} [cwd] 会话工作目录。
- * @returns {{rawInput: string, agent: {id: string, cwd: string}}} invocation。
- */
-function invoke(rawInput, cwd = '') {
-  return { rawInput, agent: { id: 'agent-1', cwd } };
+/** Agent 只有 id；工作目录由宿主会话服务提供。 */
+function invoke(rawInput) {
+  return { rawInput, agent: { id: 'agent-1' } };
 }
 
 test('commands: 无参数时显示 status，且如实报告当前开关', async () => {
@@ -195,9 +195,9 @@ test('commands: 未知参数返回 error 并附用法', async () => {
 test('commands: sync-skill 在没有会话 cwd 时明确报错', async () => {
   /* 这条分支最容易被写成「静默成功」—— 拿不到 cwd 就什么都不同步，
      然后返回 success。那样用户会以为同步过了。 */
-  const box = mount();
+  const box = mount({ noCwd: true });
   try {
-    const result = await box.handler(invoke('sync-skill', ''));
+    const result = await box.handler(invoke('sync-skill'));
     assert.equal(result.kind, 'error', '没有 cwd 必须报错');
     assert.match(result.text, /工作目录/, '必须说明是拿不到工作目录');
   } finally {
@@ -208,7 +208,7 @@ test('commands: sync-skill 在没有会话 cwd 时明确报错', async () => {
 test('commands: sync-skill 在项目没有副本时说明「无需同步」而非报错', async () => {
   const box = mount();
   try {
-    const result = await box.handler(invoke('sync-skill', box.dir));
+    const result = await box.handler(invoke('sync-skill'));
     assert.equal(result.kind, 'success', '没有副本不是错误');
     assert.match(result.text, /没有.*副本|无需同步/, '必须说明项目里没有这份副本');
   } finally {
@@ -221,7 +221,7 @@ test('commands: gate 在空笔记树时返回失败而不是假绿', async () =>
      vendored 脚本在空集合上会 exit 0，外壳负责把「没有可验对象」判成失败。 */
   const box = mount();
   try {
-    const result = await box.handler(invoke('gate', box.dir));
+    const result = await box.handler(invoke('gate'));
     const text = String(result.text ?? '');
     assert.match(text, /失败|未通过|NO_NOTES/, `空笔记树必须报失败，实际：${text.slice(0, 200)}`);
     assert.doesNotMatch(text, /全部通过|3 条全部/, '空树绝不能报「全部通过」');
@@ -230,13 +230,78 @@ test('commands: gate 在空笔记树时返回失败而不是假绿', async () =>
   }
 });
 
+test('commands: 未定位时状态保留开关信息，门禁和写入均拒绝，不信任 agent.cwd', async t => {
+  const box = mount({ noCwd: true });
+  t.after(box.cleanup);
+  const agent = { id: 'agent-1', cwd: box.dir };
+  const status = await box.handler({ agent, rawInput: 'status' });
+  assert.match(status.text, /无法确定工作目录/);
+  assert.doesNotMatch(status.text, /未建立/);
+  for (const rawInput of ['init', 'gate', 'sync-skill --yes']) {
+    const result = await box.handler({ agent, rawInput });
+    assert.equal(result.kind, 'error');
+    assert.match(result.text, /工作目录/);
+  }
+  assert.equal(existsSync(join(box.dir, '.agents')), false);
+});
+
+test('commands: 工作树已删除时不写入旧项目，也不恢复被移除的目录', async t => {
+  const box = mount({ workingDirectory: { get: () => join(box.dir, 'removed') } });
+  t.after(box.cleanup);
+  mkdirSync(join(box.dir, '.git'));
+  const result = await box.handler(invoke('init'));
+  assert.equal(result.kind, 'error');
+  assert.equal(existsSync(join(box.dir, '.agents')), false);
+  assert.equal(existsSync(join(box.dir, 'removed')), false);
+});
+
+test('commands: 工作树子目录下初始化、状态和副本同步均定位到新根', async t => {
+  let cwd;
+  const box = mount({ workingDirectory: { get: () => cwd } });
+  t.after(box.cleanup);
+  const repo = join(box.dir, 'worktree');
+  cwd = join(repo, 'src');
+  mkdirSync(cwd, { recursive: true });
+  writeFileSync(join(repo, '.git'), 'gitdir: ../.git/worktrees/example\n');
+  assert.equal((await box.handler(invoke('init'))).kind, 'success');
+  const root = join(repo, '.agents', 'notes');
+  assert.ok(existsSync(join(root, 'implemented')));
+  assert.ok((await box.handler(invoke('status'))).text.includes(root));
+  assert.equal(existsSync(join(cwd, '.agents')), false);
+  assert.equal(existsSync(join(box.dir, '.agents')), false);
+
+  const skill = join(repo, '.agents', 'skills', 'agent-notes');
+  mkdirSync(skill, { recursive: true });
+  const local = readFileSync(join(PACKAGE_ROOT, 'skills', 'agent-notes', 'SKILL.md'), 'utf8') + '\n本地规则\n';
+  writeFileSync(join(skill, 'SKILL.md'), local);
+  const missing = join(skill, 'templates', 'proposed.md');
+  const preview = await box.handler(invoke('sync-skill'));
+  assert.equal(preview.kind, 'success', preview.text);
+  assert.match(preview.text, /预览（未写入）/);
+  assert.match(preview.text, /跳过.*本地修改/);
+  assert.ok(preview.text.includes(skill));
+  assert.match(preview.text, /--yes/);
+  assert.equal(existsSync(missing), false);
+  const applied = await box.handler(invoke('sync-skill --yes'));
+  assert.equal(applied.kind, 'success', applied.text);
+  assert.match(applied.text, /已写入/);
+  assert.match(applied.text, /跳过.*本地修改/);
+  assert.ok(existsSync(missing));
+  assert.equal(readFileSync(join(skill, 'SKILL.md'), 'utf8'), local);
+  const again = await box.handler(invoke('sync-skill'));
+  assert.match(again.text, /手动核对/);
+  assert.match(again.text, /SKILL\.md/);
+  assert.doesNotMatch(again.text, /--yes|已写入|版本一致/);
+});
+
 test('commands: init 建出笔记树骨架', async () => {
   const box = mount();
   try {
-    const result = await box.handler(invoke('init', box.dir));
+    const result = await box.handler(invoke('init'));
     assert.equal(result.kind, 'success');
     assert.match(result.text, /笔记树/, '必须说明建了什么');
     /* 真的落盘了才算 —— 只看文案会被「只打印不建目录」的实现骗过。 */
+    assert.ok(existsSync(join(box.dir, '.agents', 'notes', 'implemented')));
     const created = result.text;
     assert.match(created, /implemented|proposed|rejected/, '输出里必须列出建出的目录');
   } finally {

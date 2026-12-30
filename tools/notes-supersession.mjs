@@ -39,7 +39,7 @@
  */
 import { spawnSync } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { join, posix } from 'node:path';
 
 /**
  * git 输出的上限。`spawnSync` 默认 1MB，大仓库会超。
@@ -70,14 +70,39 @@ function git(args) {
   };
 }
 
-/**
- * 按行切分并去掉空项。
- *
- * @param {string} text 原始输出。
- * @returns {string[]} 行列表。
- */
-function splitLines(text) {
-  return text.split('\n').map((line) => line.trim()).filter((line) => line !== '');
+/** 从同时含路径与模式的 Git 快照读取笔记，不能让未暂存修改替提交作证。 */
+function noteSnapshot(revision, noteDirs) {
+  const args = revision ? ['ls-tree', '-rz', '--full-tree', revision] : ['ls-files', '--stage', '-z', '--full-name'];
+  const result = git(['-C', repoRoot, '--literal-pathspecs', ...args, '--', ...noteDirs]);
+  if (!result.ok) throw new Error(result.err || '无法读取笔记清单');
+  const files = new Map();
+  for (const record of result.out.split('\0')) {
+    const tab = record.indexOf('\t');
+    if (tab < 0) continue;
+    const [mode, second, third] = record.slice(0, tab).split(' ');
+    if (!/^100(?:644|755)$/.test(mode) || (!revision && third !== '0')) continue;
+    files.set(record.slice(tab + 1), revision ? third : second);
+  }
+  const texts = new Map();
+  return (path) => {
+    const oid = files.get(path);
+    if (!oid) return undefined;
+    if (!texts.has(oid)) {
+      const blob = git(['cat-file', 'blob', oid]);
+      if (!blob.ok) throw new Error(`无法读取 ${path}：${blob.err}`);
+      texts.set(oid, blob.out);
+    }
+    return texts.get(oid);
+  };
+}
+
+/** 指向普通说明文档不算关系；正文完整格式由三道笔记门禁另验。 */
+const NOTE_PATH = /^(?:implemented|proposed|rejected|archived)\/(?:feature|bug-fix|simplification|architecture|process|testing)\/\d{4}-\d{2}-\d{2}-[^/]+\.md$/;
+function isTarget(path, noteDirs) {
+  return noteDirs.some((dir) => {
+    const prefix = dir.replace(/\/$/, '') + '/';
+    return path.startsWith(prefix) && NOTE_PATH.test(path.slice(prefix.length));
+  });
 }
 
 /**
@@ -163,38 +188,41 @@ function isDraft(path) {
   return /\/proposed\//.test(path) || /\/rejected\//.test(path);
 }
 
-/**
- * 检查一篇笔记是否声明了与既有笔记的关系。
- *
- * @param {string} repoRoot 仓库根。
- * @param {string} path 笔记的相对路径。
- * @returns {{ok: boolean, reason: string}} 判定结果。
- */
-function declaresRelation(repoRoot, path) {
-  const full = resolve(repoRoot, path);
-  let text;
-  try {
-    text = readFileSync(full, 'utf8');
-  } catch {
-    /* 读不到就当作未声明 —— 保守方向。 */
-    return { ok: false, reason: '读不到文件内容' };
+/** 只取正文中的行内链接；门禁单文件分发，和看板用同一组语法样本验证。 */
+function relationText(text) {
+  let fence = '';
+  return text.split(/\r?\n/).map((line) => {
+    const mark = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
+    if (fence) {
+      if (mark && mark[1].startsWith(fence) && !mark[2].trim()) fence = '';
+      return '';
+    }
+    if (mark) { fence = mark[1]; return ''; }
+    return line;
+  }).join('\n').replace(/(`+)[^`\n]+\1/g, '…').replace(/<!--[\s\S]*?(?:-->|$)/g, '');
+}
+
+function* relativeLinks(text) {
+  const pattern = /(?<![!\\])\[[^\]\r\n]*\]\(\s*(?:<([^>\r\n]+)>|([^\s)]+))(?:\s+"[^"]*")?\s*\)/g;
+  for (const match of text.matchAll(pattern)) {
+    const href = (match[1] ?? match[2]).split('#')[0].trim();
+    if (!href.endsWith('.md') || /^(?:[a-z][a-z0-9+.-]*:|[/\\])/i.test(href)) continue;
+    yield href;
   }
+}
 
-  /* ① 相对链接：指向笔记树里的另一篇。
-     只认 `.md` 结尾的相对链接，避免把外部 URL 或图片算进来。
-
-     must：要覆盖 markdown 的三种合法写法，否则「写了链接却被判没有」：
-       [a](b.md)             普通
-       [a](<b.md>)           尖括号包裹（路径含空格时必须这样写）
-       [a](b.md "title")     带标题
-     实测确认过：只写第一种会漏掉后两种，于是一个合规的笔记被拒绝，
-     而提示让人去加链接 —— 他明明已经加了。 */
-  const linkPattern = /\]\(\s*(?:<([^>]+\.md)(?:#[^>]*)?>|([^)\s]+\.md)(?:#[^)\s]*)?)(?:\s+"[^"]*")?\s*\)/g;
-  const links = [...text.matchAll(linkPattern)]
-    .map((m) => (m[1] ?? m[2] ?? '').trim())
-    .filter((href) => href !== '' && !/^[a-z]+:/i.test(href) && !href.startsWith('/'));
-  if (links.length > 0) {
-    return { ok: true, reason: `有 ${links.length} 个相对链接` };
+/** 针对同一快照解析源和目标；同批新增的两篇也可以互相引用。 */
+function declaresRelation(readNote, path) {
+  const raw = readNote(path);
+  if (raw === undefined) return { ok: false, reason: '快照中不是普通文件' };
+  const text = relationText(raw);
+  const source = path.replace(/\.zh\.md$/, '.md');
+  for (const href of relativeLinks(text)) {
+    const target = posix.join(posix.dirname(path), href);
+    if (target.replace(/\.zh\.md$/, '.md') === source || !isTarget(target, noteDirs)) continue;
+    if (/^\uFEFF?# Agent Note[:：][ \t]*\S/.test(readNote(target) ?? '')) {
+      return { ok: true, reason: `引用 ${target}` };
+    }
   }
 
   /* ② 显式声明独立。
@@ -258,8 +286,10 @@ function diffAdded(args) {
 
 let added;
 let label;
+let revision;
 if (typeof range === 'string' && range !== '') {
   const spec = range.includes('..') ? range : `${range}..HEAD`;
+  revision = spec.split(/\.{2,3}/).at(-1) || 'HEAD';
   const result = diffAdded(['--diff-filter=A', spec]);
   if (!result.ok) {
     console.error('✖ 无法读取提交区间，本次检查无效。退出码 2。');
@@ -295,9 +325,15 @@ if (pending.length === 0) {
 }
 
 const failures = [];
-for (const path of pending) {
-  const verdict = declaresRelation(repoRoot, path);
-  if (!verdict.ok) failures.push({ path, reason: verdict.reason });
+try {
+  const readNote = noteSnapshot(revision, noteDirs);
+  for (const path of pending) {
+    const verdict = declaresRelation(readNote, path);
+    if (!verdict.ok) failures.push({ path, reason: verdict.reason });
+  }
+} catch (error) {
+  console.error(`✖ 无法读取${label}的笔记，本次检查无效：${error.message}`);
+  process.exit(2);
 }
 
 if (failures.length === 0) {

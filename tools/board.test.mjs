@@ -9,7 +9,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -138,6 +138,54 @@ test('board: 未知分类不猜进结果（看板不替门禁做判断）', () =
   try {
     const notes = scanNotes(root);
     assert.equal(notes.length, 0, 'refactor 不在封闭集里，不得出现在看板');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('board: 链接按源文件定位，保留同目录、锚点与跨类引用，排除自身和示例', () => {
+  const body = noteBody('来源') + [
+    '行内标记 `<!--` 不是注释。',
+    '[同目录](2026-01-01-a.md) [重复](./2026-01-01-a.md#decision)',
+    '[带锚点](2026-01-02-b.md#problem) [翻译](2026-01-02-b.zh.md)',
+    '[跨类](<../feature/2026-01-03-有 空格.md#标题> "详情")',
+    '[自身](./2026-01-04-self.md) [归一后自身](../process/2026-01-04-self.md#decision)',
+    '[外链](https://example.org/2026-01-01-a.md) [无目标](missing.md)',
+    '[越界](../../../implemented/process/2026-01-05-other.md)',
+    '![图片](./2026-01-05-other.md) `[示例](./2026-01-05-other.md)`',
+    '```md', '[代码](./2026-01-05-other.md)', '```'
+  ].join('\n');
+  const processNote = { lifecycle: 'implemented', class: 'process', body: noteBody() };
+  const { dir, root } = makeRepo([
+    { ...processNote, file: '2026-01-04-self.md', body },
+    { ...processNote, file: '2026-01-01-a.md' },
+    { ...processNote, file: '2026-01-02-b.md' },
+    { ...processNote, file: '2026-01-03-有 空格.md', class: 'feature' },
+    { ...processNote, file: '2026-01-05-other.md' }
+  ]);
+  try {
+    const note = buildInlineData(root).find((n) => n.slug === 'self');
+    assert.deepEqual(note.outLinks, [
+      'implemented/process/2026-01-01-a.md',
+      'implemented/process/2026-01-02-b.md',
+      'implemented/feature/2026-01-03-有 空格.md'
+    ]);
+    assert.equal(note.rawBody, body, '示例只在提取关系时忽略，不改正文');
+    assert.ok(!('sourceRoot' in note), '单根字符串入参保留原有数据形状');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('board: 不把生命周期目录符号链接指向的外部笔记纳入数据', () => {
+  const { dir, root } = makeRepo();
+  try {
+    const outside = join(dir, 'outside');
+    mkdirSync(join(outside, 'process'), { recursive: true });
+    writeFileSync(join(outside, 'process', '2026-01-01-outside.md'), noteBody());
+    mkdirSync(root, { recursive: true });
+    symlinkSync(outside, join(root, 'implemented'), 'junction');
+    assert.deepEqual(buildInlineData([root]), []);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -1006,6 +1054,15 @@ test('board: 多个 worktree 的笔记合并，当前工作树优先', () => {
     assert.match(shared[0].title, /主仓库版本/, '当前工作树优先');
     assert.equal(shared[0].shadowedBy.length, 1, '被覆盖的那份要记下来源，不能悄悄吞掉');
     assert.match(shared[0].shadowedBy[0], /wt-a/, 'shadowedBy 指向被覆盖的 worktree');
+
+    const inline = buildInlineData(roots);
+    const current = inline.find((n) => n.slug === 'shared');
+    assert.equal(current.sourceRoot, roots[0]);
+    assert.deepEqual(current.shadowedBy, [roots[1]]);
+    const other = inline.find((n) => n.slug === 'only-b');
+    assert.equal(other.sourceRoot, roots[2]);
+    assert.deepEqual(other.shadowedBy, []);
+    assert.deepEqual(buildInlineData([roots[0]])[0].shadowedBy, []);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -1069,6 +1126,15 @@ test('notes: listGitChildren 只下探一层，跳过 node_modules', () => {
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('notes: 子目录会话首根是所属工作树，不合并嵌套仓库', t => {
+  const root = mkdtempSync(join(tmpdir(), 'an-current-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  mkdirSync(join(root, '.git'));
+  const sub = join(root, 'app');
+  mkdirSync(join(sub, 'nested', '.git'), { recursive: true });
+  assert.deepEqual(resolveNotesRoots(sub), [join(root, '.agents', 'notes')]);
 });
 
 test('notes: resolveNotesRoots 在容器目录下真的排除别人的仓库', () => {

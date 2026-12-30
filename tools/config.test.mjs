@@ -230,6 +230,7 @@ test('config: notesRoot 覆盖时，笔记树真的建在自定义位置', async
     const customRoot = join(dir, 'my-notes');
     const { registered } = mountHarness({
       stateFile: join(dir, 'state.json'),
+      sessions: new Map([['session-n', { header: { cwd: dir } }]]),
       config: { enabled: true, notesRoot: customRoot }
     });
 
@@ -238,7 +239,7 @@ test('config: notesRoot 覆盖时，笔记树真的建在自定义位置', async
 
     const result = await command.handler({
       rawInput: 'init',
-      agent: { id: 'session-n', cwd: dir, ctx: {} }
+      agent: { id: 'session-n', ctx: {} }
     });
     assert.equal(result.kind, 'success', `init 应成功，实际：${result.text}`);
 
