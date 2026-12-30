@@ -169,7 +169,7 @@ function createAgentNotesClient(require) {
   }
 
   /* ── 组件 ──────────────────────────────────────────────────────────── */
-  var boardGateGeneration = 0;
+  var stopBoardGate = null;
   var boardGateKey = null;
   /**
    * 看板闸门（**不渲染任何东西**）。
@@ -218,32 +218,65 @@ function createAgentNotesClient(require) {
       if (!main || (!sessionId && !cwd)) return undefined;
       var url = STATUS_ENDPOINT + '?session=' + encodeURIComponent(String(sessionId ?? ''));
       if (cwd !== null && cwd !== '') url += '&cwd=' + encodeURIComponent(cwd);
-      var alive = true;
-      var generation = ++boardGateGeneration;
-      var timer = null;
+      /* 新主会话可能先挂载，不能等旧组件卸载才停掉它的请求和监听。 */
+      if (stopBoardGate) stopBoardGate();
       if (boardGateKey !== url) { boardGateKey = url; syncBoardTab(false); }
       if (typeof fetch !== 'function') return undefined;
 
-      function current() { return alive && generation === boardGateGeneration; }
-      function schedule() {
-        if (current()) timer = setTimeout(check, 4000);
+      /* 只看宿主页，不能等尚未注册的看板可见才发现首篇。 */
+      var page = typeof document !== 'undefined' && typeof document.addEventListener === 'function'
+        && typeof document.removeEventListener === 'function' ? document : null;
+      var timer = null;
+      var pending = null;
+      function current() { return stopBoardGate === dispose && !page?.hidden; }
+      function pause() {
+        clearTimeout(timer);
+        timer = null;
+        var request = pending;
+        pending = null;
+        request?.abort?.();
+      }
+      function dispose() {
+        if (stopBoardGate !== dispose) return;
+        stopBoardGate = null;
+        page?.removeEventListener('visibilitychange', onVisibility);
+        pause();
+      }
+      function onVisibility() {
+        if (page.hidden) pause();
+        else if (timer === null) check();
+      }
+      function finish(request, available) {
+        if (pending !== request) return;
+        pending = null;
+        clearTimeout(timer);
+        timer = null;
+        if (!current()) return;
+        timer = setTimeout(check, 4000);
+        if (typeof available === 'boolean') syncBoardTab(available);
       }
       async function check() {
         if (!current()) return;
+        var request = typeof AbortController === 'function' ? new AbortController() : {};
+        pending = request;
+        /* 请求期限覆盖正文读取；即使传输层不响应取消，也要独立安排下一轮。 */
+        timer = setTimeout(function () {
+          finish(request);
+          request.abort?.();
+        }, 10000);
+        var data;
         try {
-          var response = await fetch(url, { headers: { accept: 'application/json' } });
-          if (response.ok) {
-            var data = await response.json();
-            if (current() && typeof data?.available === 'boolean') syncBoardTab(data.available);
-          }
-        } catch (e) { /* 请求失败不改判定，下次再查。 */ }
-        schedule();
+          var response = await fetch(url, { headers: { accept: 'application/json' }, signal: request.signal });
+          if (pending === request && response.ok) data = await response.json();
+        } catch (e) {
+          data = null; /* 请求失败不改判定，下次再查。 */
+        }
+        finish(request, data?.available);
       }
+      stopBoardGate = dispose;
+      page?.addEventListener('visibilitychange', onVisibility);
       check();
-      return function () {
-        alive = false;
-        if (timer !== null) clearTimeout(timer);
-      };
+      return dispose;
     }, [sessionId, cwd, main]);
 
     return null;
