@@ -42,8 +42,11 @@ run `/agent-notes status` to verify registration and the target repository. No m
 
 ### Session controls
 
-The skill and policy are available by default. There is no composer button. Use `/agent-notes off`
-to disable the policy for one session. Overrides win over global settings; `reset` restores inheritance.
+The default `mode: auto` adds a short policy for projects with a note or matching skill and one line
+of guidance elsewhere. Use `always` or `off` to force or disable it. When mode is omitted, legacy
+`enabled: true/false` maps to always/off. Session `on/off` overrides global settings, which override
+plugin config. `reset` restores inheritance; `reset --global` restores config. Use `/agent-notes help`
+for commands. There is no composer button.
 
 ```
 /agent-notes off --global
@@ -52,61 +55,41 @@ to disable the policy for one session. Overrides win over global settings; `rese
 
 ### The board follows the repository
 
-**The Notes tab appears automatically** when the project has the matching skill or
-the board finds at least one standalone decision note. An empty `.agents/notes`
-directory does not count. Writing the first note makes the tab appear without a reload.
+The Notes tab appears for a matching project skill or notes in the repository’s worktrees.
+An empty notes directory is not enough. This is independent of policy settings. The host checks
+for a first note while visible, pauses in the background and retries timed-out requests.
 
-> Design note: the projection only folds the host's own `command/run` events —
-> **this plugin never writes to the session log**. It cannot: it has zero
-> `@deepseek-ai` dependencies, so `appendPluginRecord` is unreachable; and the
-> fallback `session.append('plugin:…')` was measured to write a crippled record
-> (`ignorable=undefined`, unreadable by `pluginRecordOf`) that looks successful
-> while polluting the log. Riding the command event sidesteps that entirely.
+### Notes board: sources and refresh
 
-### Notes board: a "Notes" tab next to Conversation / Trajectory
+Conversation and sidebar tabs use the bundled UI. Search, filters and in-text links open notes.
+For identical paths, the current worktree wins. The drawer lists sources, distinguishing copies
+from different contents. Code comments can be copied only for the default root of the current
+worktree. An empty project never restores a browser directory or loads sample notes.
 
-A **"Notes"** tab appears beside Conversation / Trajectory. It hosts the upstream
-board UI itself (four views: architecture baseline, evolution timeline, rejected-
-alternatives vault, decision directory) — **no hand-rolled UI**:
+While visible, the board checks a content fingerprint about every four seconds. Only changes
+require the full display data. Returning triggers an immediate check; failures preserve the view
+and show retry feedback. The in-memory index is disposable; Markdown is authoritative. The host
+accepts an absolute client directory only while the session is loading, never for a remote or invalid worktree.
 
-> The tab iframes the vendored upstream asset
-> `skills/agent-notes/assets/agent-notes-board.html`; the host only injects the
-> **current session repository's** notes into the `window.__INLINE_DATA__` slot the
-> board already provides.
->
-> Why: the upstream board is a mature 76K UI (cross-reference in-degree, causal
-> chains, multi-dimensional filters). Redrawing it by hand would look worse and drift
-> from upstream forever. Through an iframe, visuals and interaction follow upstream
-> updates; this plugin only maintains the data adapter (`buildInlineData`) plus one
-> prose-rendering patch: upstream `parseMarkdown` has no GFM table rule, and
-> `lib/board-markdown.js` adds exactly that one rule while every other block keeps the
-> upstream output verbatim.
+### Search, related decisions and maintenance
 
-It reads **live disk content**, not a snapshot: the host registers read-only HTTP
-routes (`/agent-notes/ui`, `/agent-notes/board`, `/agent-notes/note`,
-`/agent-notes/health`) and re-reads on every activation.
+The `agent-notes` skill loads on demand. `agent_notes_gate` runs real checks and `agent_notes_status`
+reports state. Five read-only tools are scoped to active local projects in automatic or explicit on mode:
 
-> Why not the session projection: a projection's `view` must be a **synchronous pure
-> function** over the folded session log — it cannot touch the filesystem (verified in
-> source: `view: state => wire.view(state)`).
->
-> Security boundary: fixed route paths only, reads confined to `notesRoot` with `..`
-> rejected, and a session whose notes root cannot be resolved gets **409** — never a
-> guessed path, never the process working directory.
+- `agent_notes_search` matches space-separated `query` terms and optional `lifecycle` and `cls` filters. Archives are opt-in.
+- `agent_notes_read` takes an `id` from the results and an optional `section`, such as `decision`.
+- `agent_notes_related` ranks repository-relative `files` by full path before topic words.
+- `agent_notes_assess` takes a `query` and `files`, suggests create, update, reference or skip, and lists up to three candidates. Workers send evidence to the lead for a single ownership decision.
+- `agent_notes_health` flags potential duplicates, proposals at least 90 days old, missing sources, empty templates, supersession and conflict wording for human review only.
 
-**Two injection hazards are covered by regression tests:**
+Use `offset` and `limit` to page by item or by character. Related and assess use staged, unstaged and
+untracked Git paths when `files` is omitted. Outside Git or beyond 128 paths, supply explicit batches.
+These tools never write, archive or change gate outcomes.
 
-1. A note body containing `</script>` or `<!--` truncates the injected script block
-   (blank page, count stuck at 0). Every `<` in the JSON is emitted as `<`.
-2. Calling `String.replace` with a string replacement lets `$&` and `` $` `` in the
-   data expand as back-references, splicing raw HTML into the page. The replacement
-   must be a **function**.
-
-Once enabled, the model also gains:
-- an **`agent-notes` skill** — the full method, class rules, templates, and archival policy, loaded on demand;
-- an **`agent_notes_gate` tool** — runs the verify scripts and returns their **process exit code**, not a claim of compliance;
-- an **`agent_notes_status` tool** — current switch and note-tree overview;
-- a **session-scoped policy section** — injected only into sessions where the switch is on, leaving the global system prompt untouched.
+Successful source reads can trigger history hints for exact paths, prioritizing rejected options,
+supersession and compatibility. At most three hints per live session go through the host inbox with
+identifiers and titles, not source or note bodies. Set `reminders: false` to mute them, `injectPolicy: false`
+to disable policy and hints, or `registerTools: false` to disable tools.
 
 ### Which repository the tools act on
 
@@ -327,7 +310,7 @@ npm test                       # behavior tests (real subprocesses, real files)
 npm run gate:fault-injection   # prove the gates can go red rather than being always-green
 npm run verify                 # package self-check: manifest / patch / zero-dep / bilingual docs + badge / vendored-vs-upstream digests
 npm run sync:check             # has upstream drifted? bundled copy vs the pinned ref, byte for byte (really goes red)
-npm run evidence               # live evidence against DSH's own real SkillRegistry
+npm run evidence               # real DSH skills, commands, scopes, prompts and tool execution with an isolated session fixture
 npm run check                  # every purely local gate in sequence (run this before pushing)
 npm run check:full             # check + evidence (needs a local DSH)
 npm run hooks:install          # install the commit-msg hook: once per clone, after which a commit that should carry a note is stopped right there
@@ -355,7 +338,7 @@ This plugin **imports no `@deepseek-ai/*` package**: a profile's `node_modules` 
 - under `lib/`, only Node built-ins are used (both the browser half and the host half);
 - tools are registered as **plain objects** (DSH accepts a raw `ToolDefinition`; MCP tools arrive that way).
 
-Any `@deepseek-ai/*` import added under `lib/` turns `tools/verify-plugin.mjs` red. The single runtime dependency, `mdast-util-from-markdown`, is used only by the validation scripts under `tools/`, never on the plugin runtime path.
+`lib/` must not import `@deepseek-ai/*`. The existing `mdast-util-from-markdown` dependency is used for checks and loaded on demand by note queries.
 
 ## Components
 
@@ -368,6 +351,8 @@ Any `@deepseek-ai/*` import added under `lib/` turns `tools/verify-plugin.mjs` r
 | `lib/policy.js` | The injected policy text |
 | `lib/commands.js` | The `/agent-notes` command |
 | `lib/tools.js` | The `agent_notes_gate` / `agent_notes_status` tools |
+| `lib/sessions.js`, `lib/query-tools.js` | Auto mode, scoped tools and lifecycle |
+| `lib/knowledge.js`, `lib/health.js`, `lib/reminders.js` | History search, read-only diagnostics and hints |
 | `skills/agent-notes/` | Vendored upstream content (SKILL.md, references, templates, scripts, assets) |
 | `tools/` | Upstream merge, self-check, fault injection, tests |
 
@@ -376,7 +361,7 @@ Any `@deepseek-ai/*` import added under `lib/` turns `tools/verify-plugin.mjs` r
 - The **board template references external Google Fonts**, so offline use falls back to system fonts; functionality is unaffected.
 - Upstream syncing depends on jsDelivr reachability; when unreachable, `sync` fails loudly rather than skipping silently.
 - DSH is in developer preview. Host API changes may require follow-up.
-- Session switches persist **by session id**; after a session is deleted its override remains in the state file, and there is currently no GC.
+- Overrides are pruned only on permanent deletion events. Archiving, closing or missing a notification leaves them intact.
 - Host-repository CI wiring is left to you; the plugin does not modify repositories.
 
 ## License

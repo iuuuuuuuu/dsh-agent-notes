@@ -165,6 +165,7 @@ function mount(options) {
         return 0;
       }
     };
+    registered.prompt = services.systemPrompt;
   }
 
   // agents 服务：插件用 ctx.inject(['agents']) 拿它（属性访问 ctx.agents 在
@@ -245,6 +246,9 @@ function mount(options) {
  * @param {any} payload 事件载荷。
  */
 function emit(registered, event, payload) {
+  if (event === 'agent/created' && !payload.agent.ctx && registered.prompt) {
+    payload.agent.ctx = { systemPrompt: registered.prompt };
+  }
   for (const listener of registered.listeners.get(event) ?? []) listener(payload);
 }
 

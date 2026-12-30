@@ -490,3 +490,29 @@ test('vendored 补丁：锚点对不上时必须报 missed（不许静默降级�
   assert.equal(drift.missed.length, 2,
     '锚点对不上必须如实报 missed —— 调用方要据此告警，缺陷才不会被悄悄放回来');
 });
+
+test('状态：写入失败不提交内存，无关删除不写，恢复后可以重试', t => {
+  const dir = tempDir('an-state-rollback-');
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const path = join(dir, 'target');
+  const store = createStateStore({}, join(path, 'state.json'));
+  let changes = 0;
+  store.onChange(() => changes++);
+  writeFileSync(path, 'not a directory');
+  assert.throws(() => store.setSession('s', true));
+  assert.throws(() => store.setGlobal(true));
+  assert.throws(() => store.setPluginVersion('1.2.3'));
+  assert.equal(store.session('s'), undefined);
+  assert.equal(store.global(), undefined);
+  assert.equal(store.pluginVersion(), undefined);
+  assert.equal(store.removeSessions(['missing']), false);
+  assert.equal(changes, 0);
+  rmSync(path);
+  assert.equal(store.setSession('s', true), true);
+  store.setSession('t', false);
+  assert.equal(store.removeSessions(['t', 's', 's']), true);
+  assert.equal(changes, 3);
+  assert.deepEqual(JSON.parse(readFileSync(store.file, 'utf8')).sessions, {});
+  assert.equal(store.removeSessions(['t', 's']), false);
+  assert.equal(changes, 3);
+});

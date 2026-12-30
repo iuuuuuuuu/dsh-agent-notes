@@ -455,3 +455,19 @@ test('侧边栏宿主：component 必须把宿主 props 转交给看板，iframe
   const frameNoCwd = created.find((node) => node.type === 'iframe');
   assert.ok(!String(frameNoCwd.props.src).includes('cwd='), 'scope 没有 cwd 时不得凭空拼一个');
 });
+
+test('投影：reset --global 不清本会话覆盖', () => {
+  const opening = applyProjection(emptyProjectionState(), runEvent('off', 1));
+  const reset = applyProjection(opening, runEvent('reset --global', 2));
+  assert.notEqual(reset, opening);
+  assert.equal(reset.enabled, false);
+});
+
+test('投影：命令不接受的参数不改变本会话或全局状态', () => {
+  const opening = applyProjection(emptyProjectionState(), runEvent('on', 1));
+  for (const raw of ['off --yes', 'reset bad', 'reset --global --global', 'on --GLOBAL', 'off --global extra']) {
+    assert.equal(parseSwitchArg(raw), undefined, raw);
+    assert.equal(isGlobalSwitch(raw), false, raw);
+    assert.equal(applyProjection(opening, runEvent(raw, 2)), opening, raw);
+  }
+});
