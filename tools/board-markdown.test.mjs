@@ -181,6 +181,6 @@ test('board-markdown: 没有 </body> 的页面原样返回', () => {
 
 test('board-markdown: 看板路由真的接上了这道注入', () => {
   const source = readFileSync(join(ROOT, 'lib', 'board-route.js'), 'utf8');
-  assert.match(source, /injectMarkdownTables\(injectResponsiveCss\(withData\)\)/,
-    'board-route 必须把表格补丁接在响应式注入之外 —— 只写导出不接线等于没有');
+  assert.match(source, /injectMarkdownTables\(injectResponsiveCss\(withData, revision\)\)/,
+    '路由必须在响应式注入之外保留表格补丁，并传入同一首屏快照的指纹');
 });

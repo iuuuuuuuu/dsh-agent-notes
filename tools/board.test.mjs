@@ -9,14 +9,14 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { ARCHIVED_CARD_PATCH_ID, DRAWER_PATCH_ID, injectResponsiveCss, RESPONSIVE_CSS, RESPONSIVE_STYLE_ID } from '../lib/board-responsive.js';
 import { MARKDOWN_TABLE_PATCH_ID } from '../lib/board-markdown.js';
-import { buildBoard, buildBoardFromRoots, buildInlineData, parseNote, scanNotes } from '../lib/board.js';
+import { buildBoard, buildBoardFromRoots, buildInlineData, noteCacheStats, parseNote, scanNotes } from '../lib/board.js';
 import { firstLines, isInside, registerBoardRoutes, renderNoticePage, revisionOf } from '../lib/board-route.js';
 import { clearGitProbeCache, listGitChildren, originOf, resolveNotesRoots } from '../lib/notes.js';
 
@@ -174,6 +174,84 @@ test('board: 链接按源文件定位，保留同目录、锚点与跨类引用�
     assert.ok(!('sourceRoot' in note), '单根字符串入参保留原有数据形状');
   } finally {
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('索引：条数与权重独立受限，淘汰后仍能重建全文', t => {
+  const { maxEntries, maxBytes } = noteCacheStats();
+  assert.ok(maxEntries >= 1024);
+  assert.equal(maxBytes, 16 * 1024 * 1024);
+  const small = { lifecycle: 'implemented', class: 'feature', body: noteBody() };
+  const { dir, root } = makeRepo(Array.from({ length: maxEntries + 1 }, (_, i) => ({
+    ...small, file: `2026-01-01-${i}.md`
+  })));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  assert.equal(buildInlineData(root).length, maxEntries + 1);
+  assert.equal(noteCacheStats().entries, maxEntries);
+  const filled = noteCacheStats();
+  assert.equal(buildInlineData(root).length, maxEntries + 1);
+  assert.equal(noteCacheStats().hits - filled.hits, maxEntries);
+  assert.equal(noteCacheStats().misses - filled.misses, 1);
+  const large = noteBody() + 'a'.repeat(240 * 1024);
+  const bulk = makeRepo(Array.from({ length: 20 }, (_, i) => ({
+    ...small, file: `2026-02-01-${i}.md`, body: large
+  })));
+  t.after(() => rmSync(bulk.dir, { recursive: true, force: true }));
+  for (let round = 0; round < 2; round++) {
+    const before = noteCacheStats();
+    const data = buildInlineData(bulk.root);
+    assert.equal(data.length, 20);
+    if (round) assert.equal(noteCacheStats().hits - before.hits, before.entries);
+    assert.ok(data.every(row => row.rawBody === large));
+    assert.ok(noteCacheStats().bytes <= maxBytes);
+    assert.ok(noteCacheStats().entries < data.length);
+  }
+});
+
+test('索引：复用原文而非快照，目标增删和外部修改不污染候选链接', t => {
+  const file = '2026-01-01-source.md';
+  const { dir, root } = makeRepo([{ lifecycle: 'implemented', class: 'feature', file,
+    body: noteBody() + '[目标](2026-01-02-target.md)' }]);
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const target = 'implemented/feature/2026-01-02-target.md';
+  const before = noteCacheStats();
+  const source = buildInlineData([root])[0];
+  assert.deepEqual(source.outLinks, []);
+  source.outLinks.push('污染');
+  source.divergentRoots.push(root);
+  source.rawBody = '';
+  scanNotes(root)[0].sections.length = 0;
+  assert.ok(scanNotes(root)[0].sections.includes('Decision'));
+  writeFileSync(join(root, target), noteBody());
+  const changed = buildInlineData([root]).find(row => row.id === source.id);
+  assert.deepEqual(changed.outLinks, [target]);
+  assert.deepEqual(changed.divergentRoots, []);
+  assert.match(changed.rawBody, /目标/);
+  rmSync(join(root, target));
+  assert.deepEqual(buildInlineData(root)[0].outLinks, []);
+  assert.equal(noteCacheStats().misses - before.misses, 2);
+  assert.equal(noteCacheStats().hits - before.hits, 4);
+});
+
+test('索引：等长原地改写或原子替换，即使保留 mtime 也失效', t => {
+  const file = '2026-01-01-edit.md';
+  const { dir, root } = makeRepo([{ lifecycle: 'implemented', class: 'feature', file, body: noteBody('甲') }]);
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const path = join(root, 'implemented', 'feature', file);
+  const time = 1700000000;
+  utimesSync(path, time, time);
+  const original = statSync(path, { bigint: true });
+  assert.equal(buildInlineData(root)[0].title, '甲');
+  for (const [dest, title] of [[path, '乙'], [path + '.tmp', '丙']]) {
+    writeFileSync(dest, noteBody(title));
+    utimesSync(dest, time, time);
+    if (dest !== path) renameSync(dest, path);
+    const current = statSync(path, { bigint: true });
+    assert.equal(current.size, original.size);
+    assert.equal(current.mtimeNs, original.mtimeNs);
+    if (dest === path) assert.notEqual(current.ctimeNs, original.ctimeNs);
+    else assert.notEqual(current.ino, original.ino);
+    assert.equal(buildInlineData(root)[0].title, title);
   }
 });
 
@@ -1063,6 +1141,16 @@ test('board: 多个 worktree 的笔记合并，当前工作树优先', () => {
     assert.equal(other.sourceRoot, roots[2]);
     assert.deepEqual(other.shadowedBy, []);
     assert.deepEqual(buildInlineData([roots[0]])[0].shadowedBy, []);
+    assert.deepEqual(current.divergentRoots, [roots[1]]);
+    assert.deepEqual(other.divergentRoots, []);
+    write(wtB, '2026-01-01-shared.md', noteBody('主仓库版本'));
+    const merged = buildInlineData(roots).find(n => n.slug === 'shared');
+    assert.deepEqual(merged.shadowedBy, roots.slice(1));
+    assert.deepEqual(merged.divergentRoots, [roots[1]]);
+    write(wtB, '2026-01-01-shared.md', noteBody('主仓库版本') + '\n## Verification\n不同');
+    assert.deepEqual(buildInlineData(roots).find(n => n.slug === 'shared').divergentRoots, roots.slice(1));
+    const reversed = buildInlineData([roots[1], roots[0], roots[2]]).find(n => n.slug === 'shared');
+    assert.deepEqual(reversed.divergentRoots, [roots[0], roots[2]]);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

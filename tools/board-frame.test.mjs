@@ -31,17 +31,26 @@ test('board frame: 真实浏览器区分空文档与已渲染看板，恢复后�
   write(roots[0], '内联版本');
   write(roots[1], '同路径副本');
   write(roots[1], '其他笔记', 'implemented/feature/2026-12-30-second.md');
+  const hosted = [join(dir, 'hosted', '.agents', 'notes'), join(dir, 'copy', '.agents', 'notes')];
+  const custom = join(dir, 'custom');
+  write(custom, '自定义笔记');
+  const sampleRoots = { hosted, custom: [custom], fresh: [join(dir, 'fresh', '.agents', 'notes')] };
+  write(hosted[0], '窄屏搜索');
+  write(hosted[1], '窄屏搜索');
+  write(hosted[0], '精确目标', 'implemented/feature/2026-12-29-live-full.md');
+  write(hosted[0], '入口 [跳转](2026-12-29-live-full.md#problem)', 'implemented/feature/2026-12-30-link.md');
   let board, offline = false;
   registerBoardRoutes({ inject(_, mount) { mount({ webServer: { register(route) { board = route.handler; } } }); } }, {
-    notesRootFor: () => offline ? undefined : roots
+    notesRootFor: key => offline ? undefined : sampleRoots[key] ?? roots
   });
   const server = createServer((req, res) => {
     const url = new URL(req.url, 'http://localhost');
-    if (url.searchParams.get('session') === 'live') {
+    const session = url.searchParams.get('session');
+    if (session === 'live' || Object.hasOwn(sampleRoots, session)) {
       res.setHeader('content-security-policy', "style-src 'self' 'unsafe-inline'; font-src 'self'");
       board(req, res);
       /* 发送首屏后、首轮 /data 前修改，不能把首轮新指纹当成已应用。 */
-      if (url.pathname === '/agent-notes/ui') write(roots[0], '首刷版本');
+      if (session === 'live' && url.pathname === '/agent-notes/ui') write(roots[0], '首刷版本');
       return;
     }
     requests.push({ path: url.pathname, session: url.searchParams.get('session'), cwd: url.searchParams.get('cwd') });
@@ -157,6 +166,8 @@ test('board frame: 真实浏览器区分空文档与已渲染看板，恢复后�
           status: frame.contentDocument.getElementById('an-live-status').textContent,
           labels: [...frame.contentDocument.querySelectorAll('.an-source')].map(el => el.textContent),
           title: frame.contentDocument.getElementById('dr-headline').textContent,
+          copyDisabled: frame.contentDocument.getElementById('btn-anchor-copy').disabled,
+          anchor: frame.contentDocument.getElementById('dr-anchor-code').textContent,
           source: frame.contentDocument.getElementById('an-drawer-source').textContent
         }));
         const first = await snapshot();
@@ -165,6 +176,9 @@ test('board frame: 真实浏览器区分空文档与已渲染看板，恢复后�
         await page.evaluate(id => frame.contentWindow.openConsole(id), id);
         const opened = await snapshot();
         assert.equal(opened.title, '首刷版本');
+        assert.equal(opened.copyDisabled, false);
+        assert.ok(opened.anchor.includes('.agents/notes/' + id));
+        assert.ok(opened.source.includes('内容不同：' + roots[1]));
         assert.ok(opened.source.includes(roots[0]) && opened.source.includes(roots[1]));
         await page.evaluate(() => { frame.style.display = 'none'; });
         await page.waitForFunction(() => frame.contentWindow.__agentNotesLive.phase === 'paused');
@@ -182,12 +196,118 @@ test('board frame: 真实浏览器区分空文档与已渲染看板，恢复后�
         const updated = await snapshot();
         assert.equal(updated.error, null);
         assert.equal(updated.title, '同路径副本');
+        assert.equal(updated.copyDisabled, true);
+        assert.equal(updated.anchor, id);
         assert.ok(updated.source.includes('其他工作树') && !updated.source.includes(roots[0]));
         assert.match(updated.status, /当前工作树 0.*其他工作树 2/);
         assert.doesNotMatch(updated.status, /多版本/);
         await page.evaluate(() => frame.contentWindow.dispatchEvent(new Event('focus')));
         await page.waitForFunction(last => frame.contentWindow.__agentNotesLive.lastSuccess > last, updated.lastSuccess);
         assert.equal((await snapshot()).applied, 2, '同指纹必须不重绘');
+      } finally { await page.close(); }
+    });
+    async function hostedFrame(key, width = 400) {
+      const { page } = await setup(key);
+      const errors = [];
+      page.on('pageerror', error => errors.push(error.message));
+      await page.evaluate(({ key, width }) => {
+        frame.style.cssText = 'border:0;width:' + width + 'px;height:680px';
+        frame.src = '/agent-notes/ui?session=' + key;
+      }, { key, width });
+      await page.waitForFunction(() => frame.contentWindow.__agentNotesLive?.phase === 'synced');
+      return { page, ui: page.frameLocator('iframe'), errors };
+    }
+    await t.test('宿主空数组不恢复浏览器目录，首篇写入及删空都只显示本项目', async () => {
+      const { page, ui, errors } = await hostedFrame('fresh');
+      try {
+        const deck = ui.locator('#deck-onboarding');
+        const verifyEmpty = async () => {
+          assert.equal(await deck.isVisible(), true);
+          assert.match(await deck.innerText(), /当前项目暂无决策笔记/);
+          assert.equal(await ui.locator('#btn-authorize-dir, #btn-mount-demo, #beacon-sync').count(), 0);
+          assert.equal(await ui.locator('.canvas-view:visible').count(), 0);
+          assert.deepEqual(await page.evaluate(() => frame.contentWindow.__INLINE_DATA__), []);
+        };
+        await verifyEmpty();
+        assert.deepEqual(await page.evaluate(() => indexedDB.databases()), [], '不能启动上游已授权目录恢复');
+        write(sampleRoots.fresh[0], '第一篇');
+        await page.evaluate(() => frame.contentWindow.dispatchEvent(new Event('focus')));
+        await ui.locator('.pillar-specimen').click();
+        assert.equal(await ui.locator('#dr-headline').innerText(), '第一篇');
+        const copyButton = ui.locator('#btn-anchor-copy');
+        await page.evaluate(() => {
+          const win = frame.contentWindow;
+          Object.defineProperty(win.navigator, 'clipboard', { configurable: true, value: {
+            writeText: () => new Promise((resolve, reject) => { win.finishCopy = { resolve, reject }; })
+          } });
+        });
+        await copyButton.click();
+        assert.doesNotMatch(await copyButton.innerText(), /已复制/);
+        await page.evaluate(() => frame.contentWindow.finishCopy.reject(Error('denied')));
+        assert.match(await copyButton.innerText(), /复制失败/);
+        await copyButton.click();
+        await page.evaluate(() => frame.contentWindow.finishCopy.resolve());
+        assert.equal(await copyButton.innerText(), '已复制');
+        const archived = join(sampleRoots.fresh[0], 'archived', 'feature');
+        mkdirSync(archived, { recursive: true });
+        const extra = join(archived, '2026-01-01-example.md');
+        writeFileSync(extra, '# Agent Note: 封存样本\n\nStatus: archived\n');
+        await page.evaluate(() => frame.contentWindow.dispatchEvent(new Event('focus')));
+        await page.waitForFunction(() => frame.contentDocument.querySelector('#an-archived-card .kpi-num')?.textContent === '1');
+        rmSync(extra);
+        assert.equal(await deck.isVisible(), false);
+        rmSync(join(sampleRoots.fresh[0], id));
+        await page.evaluate(() => frame.contentWindow.dispatchEvent(new Event('focus')));
+        await deck.waitFor({ state: 'visible' });
+        await verifyEmpty();
+        assert.equal(await ui.locator('#drawer-console.open').count(), 0);
+        assert.deepEqual(errors, []);
+      } finally { await page.close(); }
+    });
+    await t.test('窄屏下真实点击搜索、筛选、复位与抽屉链接；同内容副本不报差异', async () => {
+      for (const width of [360, 400, 600]) {
+        const { page, ui, errors } = await hostedFrame('hosted', width);
+        try {
+          assert.equal(await page.evaluate(() => frame.contentWindow.innerWidth), width);
+          const query = ui.locator('#global-query');
+          await query.click();
+          await query.fill('窄屏搜索');
+          const item = ui.locator('.popover-item');
+          assert.equal(await item.evaluate(el => {
+            const rect = el.getBoundingClientRect();
+            return rect.left >= 0 && rect.right <= innerWidth;
+          }), true, width + 'px 搜索结果应在视口内');
+          await item.click({ timeout: 3000 });
+          assert.equal(await ui.locator('#dr-headline').innerText(), '窄屏搜索');
+          assert.ok((await ui.locator('#an-drawer-source').innerText()).includes('同内容副本：' + hosted[1]));
+          assert.doesNotMatch(await ui.locator('#an-live-status').innerText(), /多版本|内容不同/);
+          await ui.locator('#btn-console-close').click();
+          await ui.locator('[data-view=directory]').click();
+          assert.match(await ui.locator('.an-source').innerText(), /当前工作树 · 同内容副本 1/);
+          const toolbar = ui.locator('.matrix-toolbar');
+          assert.equal(await toolbar.evaluate(el => el.scrollWidth <= el.clientWidth && [...el.children].every(c => {
+            const rect = c.getBoundingClientRect();
+            return rect.left >= 0 && rect.right <= innerWidth;
+          })), true, width + 'px 筛选项不应超出容器');
+          await ui.locator('#select-status').selectOption('archived');
+          assert.equal(await ui.locator('#matrix-matched-count').innerText(), '匹配 0 条');
+          await ui.locator('#btn-reset-matrix-filter').click();
+          assert.equal(await ui.locator('#matrix-matched-count').innerText(), '匹配 3 条');
+          await ui.locator('.matrix-row-cell').filter({ hasText: '入口' }).click();
+          await ui.locator('#dr-body-problem .md-deep-link').click();
+          assert.equal(await ui.locator('#dr-headline').innerText(), '精确目标');
+          assert.deepEqual(errors, []);
+        } finally { await page.close(); }
+      }
+    });
+    await t.test('自定义根不提供默认注释复制', async () => {
+      const { page, ui, errors } = await hostedFrame('custom');
+      try {
+        await ui.locator('.pillar-specimen').click();
+        assert.match(await ui.locator('#an-drawer-source').innerText(), /自定义目录/);
+        assert.equal(await ui.locator('#btn-anchor-copy').isDisabled(), true);
+        assert.equal(await ui.locator('#dr-anchor-code').innerText(), id);
+        assert.deepEqual(errors, []);
       } finally { await page.close(); }
     });
     await t.test('HTTP 失败与空 HTML 只报错误，不冒充 ready 或无限恢复', async () => {

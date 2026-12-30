@@ -67,6 +67,7 @@ test('board-responsive: 归档卡补丁必须覆盖上游 5 秒一轮的重渲�
      `kpi-row.innerHTML = ...`（整体覆盖），而它 5 秒一轮。
      所以「插一次」必然被抹掉 —— 必须盯住它，被覆盖就补回。
      删掉 observe() 就会退回「插一次就没」，真机验证会挂在 25 秒后的采样上。 */
+  assert.doesNotMatch(ARCHIVED_CARD_JS, /setInterval/, '数字随快照重绘，不另设常驻定时器');
   assert.match(ARCHIVED_CARD_JS, /MutationObserver/,
     '必须有 MutationObserver —— 上游会整体覆盖 kpi-row');
   assert.match(ARCHIVED_CARD_JS, /observer\.observe\(/, '必须真的在观察');

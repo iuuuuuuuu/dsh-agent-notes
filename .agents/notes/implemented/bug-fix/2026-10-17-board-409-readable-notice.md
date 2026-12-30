@@ -2,6 +2,8 @@
 
 Status: implemented
 
+> [嵌入看板错误页](2026-12-31-board-hosted-view.md)区分未就绪与已失效目录，并覆盖 500 和 503。
+
 > 同域：本篇解决**解析不出笔记根时报什么**。**看板数据端点的性能**见
 > [../feature/2026-10-18-data-endpoint-perf-git-cache.md](../feature/2026-10-18-data-endpoint-perf-git-cache.md)，
 > **侧边栏 tab 必须转交宿主 props** 见
