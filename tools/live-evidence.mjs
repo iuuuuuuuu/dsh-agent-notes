@@ -145,7 +145,7 @@ ctx.provide('commands');
 ctx.set('commands', { register: () => () => {} });
 
 console.log('[技能] 经真实 SkillRegistry 注册与查询');
-applyPlugin(ctx, { stateFile: join(stateDir, 'state.json') });
+applyPlugin(ctx, { stateFile: join(stateDir, 'state.json'), autoUpdate: false, skillDir: join(stateDir, 'skill') });
 
 const listed = await skills.list({});
 const found = listed.find((entry) => entry.name === 'agent-notes');

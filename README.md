@@ -37,6 +37,7 @@ github:iuuuuuuuu/dsh-agent-notes
 /agent-notes reset           清除本会话覆盖，回到全局默认
 /agent-notes init            在当前仓库建出 .agents/notes 骨架
 /agent-notes gate            跑真门禁（也可 gate tree / gate format / gate archived）
+/agent-notes check-update    联网检查内置技能，报告差异但不写入
 ```
 
 ### 会话开关
@@ -203,24 +204,15 @@ node tools/configure-notes-gate.mjs --root <项目目录> --dry-run
 
 配套工具沿用项目现有布局，包括旧式 `.agents/notes-scripts/`。同步后在该项目运行自己的 CI 入口验证。
 
-### 技能副本会自己更新（异步，不阻塞启动）
+### 内置技能的后台更新
 
-`skills/agent-notes` 是 vendored 副本。为了让已安装的插件不必手动同步，插件在
-`apply` 时**后台**拉一次本仓库的技能目录（`lib/self-update.js`）：
+默认启动时异步检查，插件配置 `autoUpdate: false` 可禁用自动联网。`/agent-notes status`
+显示开关与本次加载以来最近结果。显式 `check-update` 仍会联网核验，但不改任何副本。
 
-- **绝不阻塞启动**：`scheduleSkillUpdate()` 是 fire-and-forget，网络再慢也不拖慢
-  `apply`。代价是启动那一刻技能可能还是旧的。
-- **失败静默**：断网、CDN 不可达、任何文件拉不到 → 整批放弃，**保留现有副本**。
-  技能旧一点可以接受，不可用不行。
-- **原子写入**：逐文件写 `.tmp` 再 `rename`，中途失败不留半套内容。
-- **内容相同不写盘**：避免每次启动都改 mtime、触发无谓的热替换。
-- **热替换**：真的写入新内容后调宿主的 `SkillProviderControl.invalidate()`，
-  宿主丢弃缓存并通知消费者重新取，模型下次加载即新内容。
-
-为什么从**本仓库**拉而不是原始上游：本仓库跟随原始上游合并，等于多一层人工审核
-——原始上游改坏了可以在这里挡掉。来源常量在 `UPDATE_SOURCE`。
-
-关掉它：把 `lib/index.js` 里的 `scheduleSkillUpdate(...)` 调用删掉即可（或按需加配置项）。
+只用本仓 `main` 发现版本；用同一发布标签的版本、清单和摘要核对本地文件。
+标签未就绪、版本回退、下载或校验失败均不安装。有差异才下载整批，验证后只写变化项，
+最后更新标记并通知宿主刷新技能。写失败逆序恢复；若恢复失败，检查技能目录旁
+`.an-skill-update-*` 内保留的备份。这不是跨文件原子切换，也不保证断电恢复。
 
 ### 侧边栏（dsh-better-sidebar）
 
@@ -244,15 +236,7 @@ node tools/configure-notes-gate.mjs --root <项目目录> --dry-run
 
 - 自动合并上游后会 `minor` 递增（`0.2.0` → `0.3.0`）并打 `vX.Y.Z` tag；
 - 手动发布用 `node tools/bump-version.mjs [patch|minor|major]`；
-- 版本号同时是**自更新的快速探针**：插件启动时只读一个 1.8 KB 的
-  `package.json` 判断版本变没变，变了才去拉 21 个技能文件。
-
-实测提速：冷启动（拉全部文件）约 2028 ms，热启动（版本未变）约 79 ms，
-**25.7 倍**，且热路径不产生任何文件请求。
-
-> 为什么不用 commit SHA 做探针：试过 jsDelivr 的 `resolved` 端点（对本仓库返回
-> `version: null`）、jsDelivr 版本列表（新 tag 迟迟不收录）、GitHub API `/tags`
-> （未认证 60 次/小时就 403）。三条都不通，只有读 `package.json` 稳。
+- 自动检查即使版本相同也核对文件摘要，不再只信本地标记。
 
 ### 上游会自动合并进来（不再需要手动跑）
 

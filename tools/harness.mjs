@@ -204,6 +204,7 @@ function mount(options) {
     applyPlugin(ctx, {
       stateFile: options.stateFile,
       skillDir: skillSandbox,
+      autoUpdate: false,
       ...(options.config ?? { enabled: true })
     });
     return { ctx, registered, mode, skillSandbox };
@@ -230,6 +231,7 @@ function mount(options) {
   applyPlugin(ctx, {
     stateFile: options.stateFile,
     skillDir: skillSandbox,
+    autoUpdate: false,
     ...(options.config ?? { enabled: true })
   });
   return { ctx, registered, mode, skillSandbox };

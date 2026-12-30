@@ -37,6 +37,7 @@ run `/agent-notes status` to verify registration and the target repository. No m
 /agent-notes reset           Clear this session's override, returning to the global default
 /agent-notes init            Scaffold .agents/notes in the current repository
 /agent-notes gate            Run the real gates (also: gate tree / gate format / gate archived)
+/agent-notes check-update    Check the bundled skill online without installing changes
 ```
 
 ### Session controls
@@ -237,32 +238,19 @@ node tools/configure-notes-gate.mjs --root <project-directory> --dry-run
 The setup utility follows existing layouts including legacy `.agents/notes-scripts/`. After syncing,
 run the project’s own CI entry point.
 
-### The bundled copy updates itself (async, never blocks startup)
+### Background updates of the bundled skill
 
-`skills/agent-notes` is a vendored copy. So that an installed plugin does not need a
-manual sync, it pulls this repository's skill directory **in the background** on
-`apply` (`lib/self-update.js`):
+Checks run asynchronously at startup unless the plugin config sets `autoUpdate: false`.
+`/agent-notes status` shows the switch and most recent result since loading. An explicit
+`check-update` still checks online without writing either copy.
 
-- **Never blocks startup**: `scheduleSkillUpdate()` is fire-and-forget; slow network
-  cannot delay `apply`. The tradeoff is that the copy may still be stale for the
-  instant right after startup.
-- **Fails silently**: offline, CDN unreachable, or any single file missing → the whole
-  batch is abandoned and **the existing copy is kept**. A slightly old skill is
-  acceptable; an unusable one is not.
-- **Atomic writes**: each file goes to `.tmp` then `rename`, so a mid-flight failure
-  never leaves half a tree.
-- **No rewrite when identical**: avoids touching mtime and firing a pointless hot swap
-  on every startup.
-- **Hot swap**: after actually writing new content it calls the host's
-  `SkillProviderControl.invalidate()`, which drops cached catalogs and notifies
-  consumers — the model sees the new text on its next load.
-
-Why pull from **this** repository rather than the original upstream: this repo merges
-from upstream, which adds a human review layer — if upstream breaks a rule, it can be
-blocked here. The source constant is `UPDATE_SOURCE`.
-
-To disable it, remove the `scheduleSkillUpdate(...)` call in `lib/index.js` (or gate it
-behind a config flag).
+Only version discovery uses this repository’s `main`. The matching release tag supplies
+the version, manifest and digests. Missing tags, downgrades, incomplete downloads and
+digest mismatches prevent installation. When local contents differ, the plugin downloads
+and verifies the full set, replaces only changed files, writes the marker last and refreshes
+the skill catalog. Write failures trigger rollback in reverse order. If recovery fails,
+inspect `.an-skill-update-*` backups next to the skill directory. This is not an atomic
+directory swap or a guarantee of recovery after power loss.
 
 ### Sidebar (dsh-better-sidebar)
 
@@ -290,17 +278,7 @@ Therefore:
 
 - the auto-merge bumps `minor` (`0.2.0` → `0.3.0`) and pushes a `vX.Y.Z` tag;
 - manual releases use `node tools/bump-version.mjs [patch|minor|major]`;
-- the version doubles as the **fast probe for self-update**: on startup the plugin reads
-  one 1.8 KB `package.json` to see whether the version changed, and only fetches the 21
-  skill files when it did.
-
-Measured: cold start (fetching every file) ~2028 ms, warm start (version unchanged)
-~79 ms — **25.7x**, and the warm path issues zero file requests.
-
-> Why not a commit SHA as the probe: jsDelivr's `resolved` endpoint returns
-> `version: null` for this repo, its version listing does not pick up new tags promptly,
-> and the GitHub API `/tags` endpoint 403s after 60 unauthenticated requests per hour.
-> Only reading `package.json` is reliable.
+- checks compare file digests even at the same version instead of trusting a local marker.
 
 ### Upstream merges in automatically (no more manual runs)
 
