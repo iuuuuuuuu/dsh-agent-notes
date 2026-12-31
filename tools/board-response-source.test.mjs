@@ -54,7 +54,7 @@ function templateBody(name) {
  */
 const TAILS = {
   RESPONSIVE_CSS: '.kpi-row.kpi-row-5 { grid-template-columns: minmax(0, 1fr); }',
-  ARCHIVED_CARD_JS: '}, 5000);\n})();',
+  ARCHIVED_CARD_JS: 'watch.tries = 0;\n  watch();\n})();',
   DRAWER_PATCH_JS: "window.addEventListener('focus', poll);\n})();"
 };
 

@@ -96,10 +96,9 @@ patch 里内联 `!!js`、patch 里读 `process.env`、白名单条目没理由�
 - 代价：`skills/agent-notes/` 以后不能随手放辅助文件（比如临时调试脚本），
   要么进清单（意味着它真是上游内容），要么进 `RUNTIME_ARTIFACTS`（意味着它是
   运行期产物）。这个约束是有意的，但确实比以前更容易撞红。
-- 仍未覆盖（已知且不打算在这条门禁里解决）：哈希是 **文本** sha256，二进制被有损
-  解码后写坏仍会全绿；`lib/self-update.js` 这个**第二个写者**运行时按字符串相等判断
-  是否需要覆盖，不看 manifest、锚分支不锚 commit —— 它能在门禁之外改写 vendored
-  目录，做出来的状态可能让下一个人看到方向相反的报错。这两条记在这里，不假装已解决。
+- 校验脚本仍按文本计算摘要，二进制的有损解码不在本门禁范围。运行时的第二个写者
+  `lib/self-update.js` 另按[发布快照与失败恢复](../feature/2026-12-31-skill-update-recovery.md)
+  检查标签、清单与原始字节，不再从浮动分支逐文件覆盖。
 - 相关：清单与上游比对的既有取舍见
   [2026-10-19-upstream-comparison-complete.md](./2026-10-19-upstream-comparison-complete.md)；
   归属声明的运行时依赖口径见

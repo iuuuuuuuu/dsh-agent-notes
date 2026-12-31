@@ -2,13 +2,13 @@
  * 实机证据：证明插件挂进 DSH 后，技能/工具/命令**真的被宿主注册表接受**。
  *
  * 与 integration.test.mjs 的区别：那边用自建的服务实现验证契约；这边用
- * DSH 自带的**真实服务类**（SkillRegistry / ToolRuntime / CommandRuntime），
+ * DSH 自带的真实服务类（SkillRegistry / ToolsService / CommandRuntime / SystemPrompt），
  * 走它们真实的注册与查询路径，因此能证明「宿主会认这些注册」。
  *
  * 用法：node tools/live-evidence.mjs
  */
 import { createRequire } from 'node:module';
-import { mkdtempSync, rmSync, statSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -125,11 +125,8 @@ const commandsMod = loadFromDsh('@deepseek-ai/dsh-commands');
 
 console.log('用 DSH 自带的真实服务类验证注册');
 console.log(`  DSH 位置: ${DSH_DIST}\n`);
-console.log(`  真实 SkillRegistry: ${typeof skillMod.default ?? typeof skillMod.SkillRegistry}`);
-console.log(`  真实 ToolRuntime  : ${typeof toolsMod.default ?? 'n/a'}`);
-console.log(`  真实 CommandRuntime: ${typeof commandsMod.default ?? 'n/a'}\n`);
+console.log(`  技能、工具、命令: ${skillMod.SkillRegistry.name}, ${toolsMod.ToolsService.name}, ${commandsMod.CommandRuntime.name}\n`);
 
-const stateDir = mkdtempSync(join(tmpdir(), 'agent-notes-live-'));
 const ctx = new cordis.Context();
 
 // 装真实服务：SkillRegistry 作为 Service 子类，构造时即向 ctx 注册自己，
@@ -137,43 +134,116 @@ const ctx = new cordis.Context();
 const skills = new skillMod.SkillRegistry(ctx);
 check(ctx.get('skills') !== undefined, 'SkillRegistry 已自动注册为 ctx.skills');
 
-// tools / commands 的真实实现还依赖更多服务；本脚本聚焦技能注册的真实性，
-// 这两个用同形状承接器占位（注册形状的校验由 integration.test.mjs 覆盖）。
-ctx.provide('tools');
-ctx.set('tools', { register: () => () => {} });
-ctx.provide('commands');
-ctx.set('commands', { register: () => () => {} });
+const { createScope } = loadFromDsh('@deepseek-ai/dsh-scope');
+const { SystemPrompt } = loadFromDsh('@deepseek-ai/dsh-system-prompt');
+const { NativeToolRegistry } = loadFromDsh('@deepseek-ai/dsh-tools/pipeline');
 
-console.log('[技能] 经真实 SkillRegistry 注册与查询');
-applyPlugin(ctx, { stateFile: join(stateDir, 'state.json') });
+// 只构造隔离的服务与输入。没有启动第二个 DSH，也不读取用户会话。
+const value = v => ({ get: () => v });
+const system = new SystemPrompt(ctx, { toolOrder: value(), includeRuntimeContext: value(false),
+  includeHarnessIdentity: value(false), personaPrefix: value(''), personaSuffix: value('') });
+const tools = new toolsMod.ToolsService(ctx);
+tools.setRoot(new NativeToolRegistry());
+const commands = new commandsMod.CommandRuntime(ctx);
+const agent = { id: 'sample' };
+const scope = createScope(ctx, agent);
+agent.ctx = scope.ctx;
+const stateDir = mkdtempSync(join(tmpdir(), 'agent-notes-live-'));
+try {
+  const session = { id: agent.id, header: { cwd: stateDir } };
+  ctx.provide('agents');
+  ctx.set('agents', { list: () => [agent] });
+  ctx.provide('sessions');
+  ctx.set('sessions', new Map([[agent.id, session]]));
 
-const listed = await skills.list({});
-const found = listed.find((entry) => entry.name === 'agent-notes');
-check(found !== undefined, `SkillRegistry.list() 返回了 agent-notes（共 ${listed.length} 项）`);
-if (found !== undefined) {
-  check(found.source === 'bundled', `source 为 bundled（实际 ${found.source}）`);
-  check(found.invocation.modelInvocable === true, '模型可调用');
-  check(found.invocation.userInvocable === true, '用户可调用');
-  check(typeof found.description === 'string' && found.description.length > 10, 'description 非空');
+  console.log('[技能] 经真实 SkillRegistry 注册与查询');
+  applyPlugin(ctx, { stateFile: join(stateDir, 'state.json'), notesRoot: join(stateDir, '.agents', 'notes'),
+    autoUpdate: false, skillDir: join(stateDir, 'skill') });
+
+  const listed = await skills.list({});
+  const found = listed.find((entry) => entry.name === 'agent-notes');
+  check(found !== undefined, `SkillRegistry.list() 返回了 agent-notes（共 ${listed.length} 项）`);
+  if (found !== undefined) {
+    check(found.source === 'bundled', `source 为 bundled（实际 ${found.source}）`);
+    check(found.invocation.modelInvocable === true, '模型可调用');
+    check(found.invocation.userInvocable === true, '用户可调用');
+    check(typeof found.description === 'string' && found.description.length > 10, 'description 非空');
+  }
+
+  const loaded = await skills.get('agent-notes', {});
+  check(loaded !== undefined, 'SkillRegistry.get() 取到完整定义');
+  if (loaded !== undefined) {
+    check(typeof loaded.content === 'string' && loaded.content.length > 500, `正文长度 ${loaded.content?.length ?? 0} > 500`);
+    check(loaded.content.startsWith('---') === false, '正文已剥掉 frontmatter');
+    check(loaded.resourceBase?.kind === 'directory', 'resourceBase 指向目录（相对引用可解析）');
+  }
+
+  // 按名字找不到时必须返回 undefined，而不是抛 —— 这是宿主契约。
+  const missing = await skills.get('definitely-not-a-skill-zzz', {});
+  check(missing === undefined, '未知名技能返回 undefined（契约）');
+
+  console.log('[会话] 真实命令、作用域、系统提示和工具执行；工作目录与 Agent 收件箱使用隔离样本');
+  await ctx.flush?.();
+  const command = commands.find(agent, 'agent-notes');
+  check(typeof command?.handler === 'function', '命令可发现');
+  const invoke = rawInput => command.handler({ rawInput, agent });
+  async function inspectPrompt(label, count, level) {
+    const { sections, tools: schemas } = await system.assemble({ scope: agent });
+    const prompt = sections.find(s => s.name.startsWith('agent-notes:policy:'))?.text ?? '';
+    const size = JSON.stringify(schemas).length;
+    const matches = level === 'off' ? !prompt : level === 'guide' ? prompt.includes('非平凡') && prompt.length < 130
+      : prompt.includes('Note-Ref') && prompt.length < 500;
+    // 用宿主实际投影的 JSON 而不是定义对象，避免只省正文却膨胀工具声明。
+    const budget = level === 'full' ? 1913 : 550;
+    check(matches && schemas.length === count && prompt.length + size <= budget,
+      `${label}：规范 ${prompt.length} 字符，${schemas.length} 个工具声明 ${size} 字符，合计预算 ${budget}`);
+  }
+  await inspectPrompt('普通目录', 2, 'guide');
+  const init = await invoke('init');
+  check(init.kind === 'success', '只初始化临时目录');
+  const feature = join(stateDir, '.agents', 'notes', 'implemented', 'feature');
+  mkdirSync(feature, { recursive: true });
+  writeFileSync(join(feature, '2026-01-01-runtime.md'), '# Agent Note: 验收样本\n\nStatus: implemented\n\n## Decision\n使用 `example.ts`。\n');
+  writeFileSync(join(stateDir, 'example.ts'), 'export {};');
+  ctx.emit('worktree/session-changed', session);
+  await inspectPrompt('已接入', 7, 'full');
+  check(!tools.getRegistration('agent_notes_search'), '查询工具未泄漏到全局');
+  let callId = 0;
+  const invokeTool = async (name, args) => {
+    const call = { type: 'tool-call', id: `live-${++callId}-${name}`, name, arguments: JSON.stringify(args) };
+    const batch = await tools.execute({ agent, calls: [call], signal: new AbortController().signal });
+    const result = batch.results[0].result;
+    if (result.isError) throw new Error(`执行失败：${name}`);
+    return result.value;
+  };
+  const foundNotes = await invokeTool('agent_notes_search', { query: '验收样本' });
+  const note = await invokeTool('agent_notes_read', { id: foundNotes.items[0].id, section: 'decision' });
+  check(note.content === '使用 `example.ts`。', '真实执行管线能够检索并按节读回');
+  const source = { files: ['example.ts'] };
+  check((await invokeTool('agent_notes_related', source)).items[0].id === note.id, '按路径找回同篇');
+  check((await invokeTool('agent_notes_assess', source)).recommendation === 'update', '同决定建议更新');
+  check((await invokeTool('agent_notes_health', {})).scanned === 1, '健康报告限当前项目');
+  const messages = [];
+  agent.inject = message => messages.push(message);
+  const releaseRead = tools.register({ name: 'read', description: '读取隔离样本源码', parameters: { type: 'object', properties: {} },
+    output: { schema: { type: 'object', additionalProperties: true }, render: (_, value) => [{ type: 'text', text: value.text }] },
+    async execute() { const path = join(stateDir, 'example.ts'); return { path, text: readFileSync(path, 'utf8') }; } });
+  await invokeTool('read', {});
+  await invokeTool('read', {});
+  await new Promise(resolve => setImmediate(resolve));
+  check(messages.length === 1 && messages[0].content[0].text.includes(note.id), '宿主 tools/result 触发一次去重提醒');
+  releaseRead();
+  await invoke('off');
+  await inspectPrompt('关闭后', 2, 'off');
+  check(!tools.getRegistration('agent_notes_read', agent), '关闭时移除会话查询工具');
+} finally {
+  try { await scope.dispose(); }
+  finally { rmSync(stateDir, { recursive: true, force: true }); }
 }
-
-const loaded = await skills.get('agent-notes', {});
-check(loaded !== undefined, 'SkillRegistry.get() 取到完整定义');
-if (loaded !== undefined) {
-  check(typeof loaded.content === 'string' && loaded.content.length > 500, `正文长度 ${loaded.content?.length ?? 0} > 500`);
-  check(loaded.content.startsWith('---') === false, '正文已剥掉 frontmatter');
-  check(loaded.resourceBase?.kind === 'directory', 'resourceBase 指向目录（相对引用可解析）');
-}
-
-// 按名字找不到时必须返回 undefined，而不是抛 —— 这是宿主契约。
-const missing = await skills.get('definitely-not-a-skill-zzz', {});
-check(missing === undefined, '未知名技能返回 undefined（契约）');
-
-rmSync(stateDir, { recursive: true, force: true });
 
 console.log('');
 if (failures > 0) {
   console.error(`实机证据未通过：${failures} 项`);
   process.exit(1);
 }
-console.log('实机证据通过：DSH 自带 SkillRegistry 真接受并返回本插件注册的技能。');
+console.log('实机证据通过：隔离样本经 DSH 注册、装配和执行。');

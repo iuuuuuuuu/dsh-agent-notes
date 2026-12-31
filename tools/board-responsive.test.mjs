@@ -25,6 +25,7 @@
  */
 import { strict as assert } from 'node:assert';
 import { test } from 'node:test';
+import { Script } from 'node:vm';
 
 import {
   ARCHIVED_CARD_JS,
@@ -36,6 +37,16 @@ import {
 } from '../lib/board-responsive.js';
 
 const MINIMAL = '<html><head></head><body><div id="kpi-row"></div></body></html>';
+
+test('board-responsive: 首屏指纹跟随热更新脚本且不可注入任意文本', () => {
+  const revision = '0123456789abcdef';
+  const html = injectResponsiveCss(MINIMAL, revision);
+  const script = html.split(`<script id="${DRAWER_PATCH_ID}">`)[1].split('</script>')[0];
+  assert.ok(script.includes(revision));
+  assert.ok(script.includes(DRAWER_PATCH_JS));
+  assert.doesNotThrow(() => new Script(script), '注入前后经过两层字符串转义，必须仍能执行');
+  assert.equal(injectResponsiveCss(MINIMAL, '</script><img>'), injectResponsiveCss(MINIMAL));
+});
 
 /** 去掉注释，只留可执行代码。
  *  为什么要这一步：注释里会提到 `Core.stFilter` 这类标识符来解释背景，
@@ -56,6 +67,7 @@ test('board-responsive: 归档卡补丁必须覆盖上游 5 秒一轮的重渲�
      `kpi-row.innerHTML = ...`（整体覆盖），而它 5 秒一轮。
      所以「插一次」必然被抹掉 —— 必须盯住它，被覆盖就补回。
      删掉 observe() 就会退回「插一次就没」，真机验证会挂在 25 秒后的采样上。 */
+  assert.doesNotMatch(ARCHIVED_CARD_JS, /setInterval/, '数字随快照重绘，不另设常驻定时器');
   assert.match(ARCHIVED_CARD_JS, /MutationObserver/,
     '必须有 MutationObserver —— 上游会整体覆盖 kpi-row');
   assert.match(ARCHIVED_CARD_JS, /observer\.observe\(/, '必须真的在观察');

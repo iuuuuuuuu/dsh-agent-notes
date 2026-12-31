@@ -119,6 +119,7 @@ test('supersession: markdown 的三种合法链接写法都要认', () => {
      于是「写了链接却被判没有」，而提示让人去加链接，他明明已经加了。
      这类误报最伤信任：人会开始怀疑门禁在乱报。 */
   const forms = [
+    ['行内注释字面量', '`<!--` [x](2026-01-01-old.md)'],
     ['普通', '[2026-01-01-old.md](2026-01-01-old.md)'],
     ['尖括号包裹（路径含空格时必须这样写）', '[x](<2026-01-01-old.md>)'],
     ['带标题', '[x](2026-01-01-old.md "旧笔记")'],
@@ -144,6 +145,63 @@ test('supersession: 外部 URL 不算「与既有笔记的关系」', () => {
     stageNote(dir, '.agents/notes/implemented/process/2026-02-01-new.md',
       '# Agent Note: new\n\nStatus: implemented\n\n见 [外部](https://example.com/x.md)。\n');
     assert.equal(run(dir).code, 1, '外部 URL 不能充当与既有笔记的关系');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('supersession: 自链、非笔记、未收录路径和代码示例都不能代替另一篇笔记', () => {
+  const dir = makeRepo();
+  const rel = '.agents/notes/implemented/process/2026-02-01-new.md';
+  const old = '2026-01-01-old.md';
+  const body = '# Agent Note: new\n\nStatus: implemented\n\n';
+  try {
+    stageNote(dir, 'README.md', '# 项目说明');
+    stageNote(dir, '.agents/notes-backup/implemented/process/' + old, body);
+    stageNote(dir, '.agents/notes/implemented/process/2026-01-02-not-a-note.md', '# 其他文档\nIndependent: 独立说明');
+    writeFileSync(join(dir, '.agents/notes/implemented/process/2026-01-03-untracked.md'), body);
+    for (const invalid of [
+      '[自己](./2026-02-01-new.md#decision)', '[别名](../process/2026-02-01-new.md)',
+      '[不存在](2026-01-02-missing.md)', '[未暂存](2026-01-03-untracked.md)',
+      '[根目录说明](../../../../README.md)', `[同前缀](../../../notes-backup/implemented/process/${old})`,
+      '[不是笔记](2026-01-02-not-a-note.md)', `![图片](${old})`, '`[例子](2026-01-01-old.md)`',
+      '```md\nIndependent: 仅示例\n[例子](2026-01-01-old.md)\n```', '<!-- Independent: 示例 -->'
+    ]) {
+      stageNote(dir, rel, body + invalid);
+      const { code, out } = run(dir);
+      assert.equal(code, 1, `${invalid} 不应放行：${out}`);
+      assert.ok(out.includes(rel), '必须明确指出未声明关系的笔记');
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('supersession: 自定义目录下同批关联，暂存与区间检查都不借用工作区正文和目标', () => {
+  const dir = makeRepo();
+  const git = (...args) => execFileSync('git', args, { cwd: dir, encoding: 'utf8', windowsHide: true });
+  const from = '决策/implemented/process/2026-02-01-new.md';
+  const to = '决策/implemented/feature/2026-01-02-有 空格.md';
+  const body = '# Agent Note: 决策\n\nStatus: implemented\n\n';
+  try {
+    stageNote(dir, '.agents/notes-coverage.json', JSON.stringify({ noteDirs: ['决策/'] }));
+    stageNote(dir, from, body);
+    const linked = body + '[同批](<../feature/2026-01-02-有 空格.md#决策> "标题")';
+    writeFileSync(join(dir, from), linked);
+    stageNote(dir, to, body + 'Independent: 另一项决定');
+    assert.equal(run(dir).code, 1, '工作区有链接，暂存正文没有');
+    stageNote(dir, from, linked);
+    writeFileSync(join(dir, from), body);
+    writeFileSync(join(dir, to), '# 目标已改为非笔记');
+    assert.equal(run(dir).code, 0, '两个暂存版本有效，工作区修改不能误拒');
+    const base = git('rev-parse', 'HEAD').trim();
+    git('commit', '-q', '-m', 'linked notes');
+    const linkedHead = git('rev-parse', 'HEAD').trim();
+    stageNote(dir, from, body);
+    git('commit', '-q', '-m', 'remove relation');
+    assert.equal(run(dir, ['--range', `${base}..${linkedHead}`]).code, 0, '历史区间只看右端');
+    writeFileSync(join(dir, from), linked);
+    assert.equal(run(dir, ['--range', `${base}..HEAD`]).code, 1, '工作区链接不能替代区间内的声明');
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

@@ -75,9 +75,10 @@ test('集成：工具与命令真注册，且形状符合宿主契约', () => {
 test('集成：/agent-notes 命令真驱动开关并落盘', async () => {
   const { dir, file } = tempState();
   try {
-    const { registered } = mount({ stateFile: file });
+    const agent = { id: 'sess-int-1' };
+    const sessions = new Map([[agent.id, { header: { cwd: dir } }]]);
+    const { registered } = mount({ stateFile: file, sessions });
     const command = registered.commands[0];
-    const agent = { id: 'sess-int-1', cwd: dir };
 
     // 初始应跟随兜底（开）。
     const initial = await command.handler({ agent, rawInput: '', signal: new AbortController().signal });
@@ -121,9 +122,12 @@ test('集成：/agent-notes 命令真驱动开关并落盘', async () => {
 test('集成：/agent-notes gate 真跑门禁，坏笔记必须让命令失败', async () => {
   const { dir, file } = tempState();
   try {
-    const { registered } = mount({ stateFile: file });
+    const agent = { id: 'sess-gate' };
+    const cwd = join(dir, 'src');
+    mkdirSync(cwd);
+    const sessions = new Map([[agent.id, { header: { cwd } }]]);
+    const { registered } = mount({ stateFile: file, sessions });
     const command = registered.commands[0];
-    const agent = { id: 'sess-gate', cwd: dir };
 
     // 先建一棵坏树：非法分类目录。
     const badDir = join(dir, '.agents', 'notes', 'implemented', 'refactor');
@@ -286,3 +290,110 @@ function ctxPrompt(registered) {
     }
   };
 }
+
+test('集成：只在永久删除时批量清理覆盖，保留其他会话、全局和版本', async t => {
+  const { dir, file } = tempState();
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const { registered } = mount({ stateFile: file });
+  const change = (id, rawInput) => registered.commands[0].handler({ rawInput, agent: { id } });
+  await change('gone', 'off');
+  await change('other', 'on');
+  await change('dormant', 'off');
+  await change('dormant', 'on --global');
+  emit(registered, 'agent/created', { agent: { id: 'other' } });
+  const readState = () => JSON.parse(readFileSync(file, 'utf8'));
+  const initial = readState();
+  assert.ok(initial.pluginVersion);
+  emit(registered, 'agent/disposed', { agent: { id: 'other' } });
+  emit(registered, 'workspace/session-archived', { sessionIds: ['gone', 'other'] });
+  assert.deepEqual(readState(), initial);
+  emit(registered, 'workspace/session-deleted', { sessionIds: ['gone', 'other', 'absent', 'gone'] });
+  assert.deepEqual(readState(), { ...initial, sessions: { dormant: false } });
+});
+
+test('自动模式：首篇、工作树切换、全局和会话覆盖实时更新且不重复挂载', async t => {
+  const { dir, file } = tempState();
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  let cwd = join(dir, 'empty');
+  const other = join(dir, 'plain');
+  for (const repo of [cwd, other]) mkdirSync(repo);
+  const session = { id: 'live', header: { cwd } };
+  const { registered } = mount({ stateFile: file, config: {}, workingDirectory: { get: () => cwd },
+    sessions: new Map([[session.id, session]]) });
+  const agent = { id: session.id, ctx: { systemPrompt: ctxPrompt(registered) } };
+  const command = rawInput => registered.commands[0].handler({ rawInput, agent });
+  const status = () => registered.tools.find(t => t.name === 'agent_notes_status').execute({}, { agent });
+  const input = () => emit(registered, 'agent/inbox/inserted', { agent, message: { source: { kind: 'user' } } });
+  emit(registered, 'agent/created', { agent });
+  const light = registered.sections[0];
+  assert.ok(light.text.length < 130 && light.text.includes('非平凡'));
+  assert.equal((await status()).policy, 'guide');
+  assert.match((await command('status')).text, /auto.*简短引导/);
+  assert.equal((await command('help')).kind, 'success');
+  assert.equal((await command('init --dry-run')).kind, 'error');
+  for (const raw of ['off --yes', 'reset bad', 'reset --global --global', 'on --GLOBAL', 'off --global extra']) {
+    assert.equal((await command(raw)).kind, 'error', raw);
+  }
+  assert.equal((await status()).mode, 'auto');
+  assert.equal(existsSync(join(cwd, '.agents')), false);
+  assert.equal((await command('init')).kind, 'success');
+  input();
+  assert.equal(registered.sections[0], light, '空树不激活');
+  mkdirSync(join(cwd, '.agents', 'notes', 'implemented', 'process'));
+  const note = join(cwd, '.agents', 'notes', 'implemented', 'process', '2026-01-01-first.md');
+  writeFileSync(note, '# Agent Note: 首篇\n\nStatus: implemented\n');
+  input(); input();
+  assert.equal(registered.sections.length, 1);
+  assert.equal(registered.sectionsDisposed, 1);
+  assert.equal((await status()).policy, 'full');
+  assert.match(registered.sections[0].text, /Note-Ref.*Note-Skip/);
+  assert.ok(registered.sections[0].text.length < 500);
+  cwd = other;
+  for (const f of registered.listeners.get('session/event')) f(session, { type: 'workspace-root/change' });
+  assert.equal((await status()).policy, 'guide');
+  await command('on --global');
+  assert.equal((await status()).mode, 'always');
+  assert.equal((await status()).policy, 'full');
+  await command('off');
+  await command('reset --global');
+  assert.equal(registered.sections.length, 0);
+  assert.equal((await status()).mode, 'off');
+  await command('reset');
+  assert.equal((await status()).mode, 'auto');
+  assert.equal((await status()).policy, 'guide');
+  emit(registered, 'agent/disposed', { agent: { id: agent.id } });
+  input();
+  assert.equal(registered.sections.length, 0);
+});
+
+test('显式模式优先于旧配置，禁用规范不影响技能，子任务提示交主控', async t => {
+  for (const [config, expected] of [
+    [{ mode: 'off', enabled: true }, 'off'], [{ mode: 'always', enabled: false }, 'full'],
+    [{ enabled: true }, 'full'], [{ mode: 'always', injectPolicy: false }, 'off']
+  ]) {
+    const { dir, file } = tempState();
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    const { registered } = mount({ stateFile: file, config });
+    const agent = { id: 'sub', session: { header: { origin: 'subagent' } }, ctx: { systemPrompt: ctxPrompt(registered) } };
+    emit(registered, 'agent/created', { agent });
+    assert.equal(registered.providers.length, 1);
+    const status = await registered.tools.find(t => t.name === 'agent_notes_status').execute({}, { agent });
+    assert.equal(status.policy, expected);
+    if (expected === 'full') assert.match(registered.sections[0].text, /主控/);
+    else assert.equal(registered.sections.length, 0);
+  }
+});
+
+test('关闭工具或命令时，会话规范只提可用的入口', t => {
+  for (const config of [{ registerTools: false }, { registerCommands: false }]) {
+    const { dir, file } = tempState();
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    const { registered } = mount({ stateFile: file, config: { mode: 'always', ...config } });
+    const agent = { id: 'custom', ctx: { systemPrompt: ctxPrompt(registered) } };
+    emit(registered, 'agent/created', { agent });
+    const text = registered.sections[0].text;
+    assert.equal(text.includes('agent_notes_gate'), config.registerTools !== false);
+    assert.equal(text.includes('sync-skill'), config.registerCommands !== false);
+    assert.match(text, /新决定必写.*Note-Ref.*按需.*Note-Skip/);
+  }
+});

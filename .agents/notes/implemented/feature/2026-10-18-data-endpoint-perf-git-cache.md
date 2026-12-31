@@ -2,6 +2,8 @@
 
 Status: implemented
 
+> 当前数据传输采用[首屏指纹与变更协商](2026-12-31-board-revision.md)，原文前三行的裁剪在完整指纹计算之后。
+
 ## Problem
 
 热更新轮询（见 [../bug-fix/2026-10-18-board-live-refresh-on-note-change.md](../bug-fix/2026-10-18-board-live-refresh-on-note-change.md)

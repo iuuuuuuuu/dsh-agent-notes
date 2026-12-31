@@ -19,38 +19,14 @@
 
 ## 安装
 
-```sh
-# 从本地目录装进你的 profile（开发期）
-dsh plugin add --profile <你的profile> /path/to/dsh-agent-notes
+在 DSH 的插件管理中添加本地仓库目录，或使用以下 GitHub 来源：
 
-# 或从 GitHub
-dsh plugin add --profile <你的profile> github:iuuuuuuuu/dsh-agent-notes
+```
+github:iuuuuuuuu/dsh-agent-notes
 ```
 
-> **注意：`plugin add` 只写依赖，不会把插件加进启用列表。** 实测确认：它把
-> 包名写进 `profiles/<profile>/package.json` 的 `dependencies`，但
-> `dsh.profile.bundles` 里没有这一项 —— 而 DSH 是按 `bundles` **逐层加载**
-> 插件的（每层读该包自己的 `cordis.patch.yml`）。所以只 `add` 的话插件装了
-> 却不生效，`--dump-config` 里也看不到它。
->
-> 还需要手动把包名加进 `bundles`：
->
-> ```jsonc
-> // $DSH_HOME/profiles/<你的profile>/package.json
-> "dsh": {
->   "profile": {
->     "bundles": [
->       "@deepseek-ai/dsh-base",
->       "@deepseek-ai/dsh-web-app",
->       "dsh-agent-notes"        // ← 加这一行
->     ]
->   }
-> }
-> ```
->
-> 然后**重启 DSH**。验证是否真加载：`dsh --profile <你的profile> --dump-config`
-> 里应出现 `# == dsh-agent-notes` 与 `- id: agent-notes`。若只在依赖里而不在
-> `bundles` 里，启动日志不会有报错，插件却完全没跑 —— 这是最容易踩空的一步。
+确认启用的包名是 `@iuuuuuuuu/agent-notes`。按宿主提示重启后，在会话中执行
+`/agent-notes status` 确认注册及目标仓库；无需手改 profile。
 
 ## 用起来
 
@@ -61,86 +37,60 @@ dsh plugin add --profile <你的profile> github:iuuuuuuuu/dsh-agent-notes
 /agent-notes reset           清除本会话覆盖，回到全局默认
 /agent-notes init            在当前仓库建出 .agents/notes 骨架
 /agent-notes gate            跑真门禁（也可 gate tree / gate format / gate archived）
+/agent-notes check-update    联网检查内置技能，报告差异但不写入
 ```
 
-### 默认是关闭的
+### 会话开关
 
-装好插件后，**新会话和旧会话默认都不启用**，需要时手动打开（点胶囊，或
-`/agent-notes on`）。这样装上插件不会悄悄改变任何既有会话的行为。
-
-想让所有会话默认开启，二选一：
+默认 `mode: auto`：当前项目已有独立笔记或配套技能时注入简版规范，其他会话只给一句引导。
+`always` 始终启用，`off` 不注入。未指定模式时，旧 `enabled: true/false` 分别对应始终启用和关闭。
+会话 `on/off` 优先于全局设置，再看插件配置。`reset` 恢复跟随全局，`reset --global` 恢复插件配置。
+用 `/agent-notes help` 查看命令；无需输入区按钮。
 
 ```
-/agent-notes on --global        # 运行时改全局默认，落盘持久化
+/agent-notes off --global
+/agent-notes on --global
 ```
 
-或在插件配置里写 `enabled: true`（仅在该配置生效的 profile 里）。
+### 看板跟随仓库
 
-会话级开关优先级高于全局：单独关掉某个会话后，改全局也不会影响它。
+项目有配套技能，或同一仓库的工作树中有笔记时，「笔记」tab 自动出现。仅有空目录不算。
+看板独立于规范开关。宿主页可见时检测首篇，隐藏时停止探测；请求超时会重试。
 
-### 默认生效，无开关按钮
+### 笔记看板：来源与刷新
 
-**装上就生效**：默认提供笔记技能与会话规范，不需要先点开关。
+对话区和侧栏都复用内置看板。搜索、筛选或点击正文链接可打开原笔记。
+同路径优先当前工作树，抽屉区分同内容副本与不同版本，并列出来源。只有当前工作树的
+默认根提供代码注释复制。空项目不会恢复浏览器记住的其他目录或载入样例。
 
-> 2026-11-12 起输入区那枚「● 笔记规范」胶囊**已移除** ——「这个仓库用不用笔记」
-> 是仓库的事实，不该每会话手动确认。要关仍有两条路：`enabled: false`，或
-> `/agent-notes off`。
+看板可见时约每 4 秒校对一次内容指纹，未变化只回确认；变化才传整份展示数据。
+切回时立即检查，失败保留原画面并提示重试。内存索引可随时重建，Markdown 文件仍是唯一依据。
+服务端只在会话尚未加载时接受前端的绝对工作目录；远程或已失效工作树不回退旧目录。
 
-**「笔记」tab 自动出现**：项目装了对应技能，或看板能找到至少一篇独立决策笔记。
-空的 `.agents/notes` 不算；会话中写入首篇后，无需重载即可显示。
+### 检索、关联和维护
 
-> 设计说明：插件**不写会话日志**（零 `@deepseek-ai` 依赖，拿不到
-> `appendPluginRecord`；退路 `session.append('plugin:…')` 会写出 `ignorable=undefined`
-> 的残废记录）。状态一律走「宿主自己写的命令事件」或磁盘事实。
+常驻技能 `agent-notes` 按需加载；`agent_notes_gate` 跑真门禁，`agent_notes_status` 查状态。
+本地项目在自动识别生效或显式开启后提供五个只读工具：
 
-### 笔记看板：对话区多一个「笔记」tab
+- `agent_notes_search` 按空格分词（`query`），可按 `lifecycle`、`cls` 筛选。默认不查归档。
+- `agent_notes_read` 使用结果 `id` 读全文或 `section` 小节，如 `decision`。
+- `agent_notes_related` 按仓库相对路径 `files` 找历史决策，完整路径比主题词优先。
+- `agent_notes_assess` 接收 `query` 和 `files`，建议新建、更新、引用或免写，列前三条证据。并行时子任务交回依据，主控统一判断归属。
+- `agent_notes_health` 列出疑似重复、已满 90 天的提案、缺失源码、空模板、替代和冲突线索，仅供人工核对。
 
-对话 / 轨迹 旁边会多出一个 **「笔记」** tab，里面就是上游那套成品看板
-（架构基线 / 演进时间线 / 避坑智库 / 决策清单四个视图），**不自绘 UI**：
+列表和正文可传 `offset`、`limit`，分别按条、字符分页。关联和评估省略 `files` 时读取 Git 暂存、
+未暂存和未跟踪路径；非 Git 项目或超过 128 个文件时请显式分批传入。不会自动落笔、归档或改动门禁。
 
-> tab 里用 iframe 加载 vendored 的上游资产
-> `skills/agent-notes/assets/agent-notes-board.html`，宿主只负责把**当前会话仓库**的
-> 笔记实时注入它预留的 `window.__INLINE_DATA__` 插槽。
->
-> 理由：官方看板是 76K 成熟 UI（交叉引用入度、因果链路、多维筛选），自绘只会
-> 更丑、越走越远。iframe 让视觉与交互跟随上游更新，本插件只维护数据适配层
-> （`lib/board.js` 的 `buildInlineData`）与一处正文渲染补丁：上游 `parseMarkdown`
-> 不认 GFM 表格，`lib/board-markdown.js` 只补这一条，其余沿用上游输出。
-
-它读的是**实时磁盘内容**而不是静态快照：宿主注册只读 HTTP 路由
-（`/agent-notes/ui`、`/agent-notes/board`、`/agent-notes/note`、`/agent-notes/health`），
-每次切到该 tab 现读。
-
-> 不用会话投影的原因：投影的 `view` 必须是**同步纯函数**，读不到文件系统
-> （已核对源码 `view: state => wire.view(state)`）。
->
-> 安全边界：路由只接受固定路径，只读 `notesRoot` 之下且拒绝任何 `..`；
-> 会话解析不出笔记根时返回 **409**，绝不猜一个路径或退回进程目录。
-
-**注入数据必须防住两件事**（都有回归测试）：
-
-1. 笔记正文里出现 `</script>`、`<!--` 这类片段时，会把注入的脚本块从中间截断
-   —— 表现为页面空白、计数恒为 0。做法是把 JSON 里每个 `<` 转成 `<`。
-2. 用字符串形式调 `String.replace` 时，数据里的 `$&`、`` $` `` 会被当成反向引用
-   展开，凭空塞进原 HTML 片段。必须用**函数式** replace。
-
-开启后，模型侧还会自动获得：
-- **`agent-notes` 技能** —— 完整方法论、六类判定、模板、归档规矩，按需加载；
-- **`agent_notes_gate` 工具** —— 真跑校验脚本并返回**进程退出码**，不是「看起来合规」；
-- **`agent_notes_status` 工具** —— 当前开关与笔记树概况；
-- **会话级规范段** —— 只在开关打开的会话注入，不污染全局系统提示词。
+成功读取项目源码后，插件只为明确的路径引用提供历史线索，优先否决、替代和兼容性决定。
+每个活跃会话最多三条，只通过宿主收件箱传标识和标题，不发送源码或笔记正文。
+用 `reminders: false` 关闭提醒；`injectPolicy: false` 禁止规范和提醒；`registerTools: false` 禁止工具。
 
 ### 工具作用于哪个仓库
 
-`agent_notes_gate` / `agent_notes_status` 默认作用于**当前会话的仓库根**
-（取自会话头的 `cwd`，向上找含 `.git` 的目录）。也可以显式传 `cwd` 覆盖。
-
-**会话拿不到工作目录时会明确失败**，返回 `passed: false` + `reason: "NO_SESSION_CWD"`，
-而不是退回进程当前目录。这一点是刻意的：DSH 进程的 cwd 是**它自己的安装目录**，
-那里往往也有 `.agents/notes`（DSH 自己的开发笔记），退回过去会真的跑通并返回
-绿 —— 但测的根本不是你的仓库，属于「假绿」。宁可报错。
-
-> 所以：如果你的会话是在没有工作区的状态下建的，跑门禁请显式传 `cwd`。
+工具和命令使用当前会话的工作目录，再向上找到最近的 Git 仓库根。
+校验和计数针对当前工作树，看板可合并其他工作树；同目录互引按完整笔记路径识别。
+`agent_notes_gate` 可显式传入 `cwd`。没有可信工作目录时不会使用宿主进程目录，
+远程会话不在本机执行。
 
 ### 目标仓库不必是 Node 项目
 
@@ -182,21 +132,14 @@ class 封闭集（六种，不可自造）：`feature`、`bug-fix`、`simplifica
 ## 门禁：以退出码为准
 
 ```sh
-node skills/agent-notes/scripts/verify-agent-note-tree.ts       # 目录/分类/文件名/相对链接
-node skills/agent-notes/scripts/verify-agent-note-format.ts     # 头部/必备小节/备选方案/禁提案标题
-node skills/agent-notes/scripts/verify-archived-agent-notes.ts  # 归档封印只增不改
+npm run notes:gate
+npm run notes:coverage
+npm run notes:supersession
 ```
 
-这些门禁**已被故障注入证明会真的变红**（见下）。插件把门禁能力交给模型，但**强制仍应放在宿主仓库的 CI**：
-
-```yaml
-# .github/workflows/verify-notes.yml（模板见 skills/agent-notes/templates/verify-notes.yml）
-- run: node skills/agent-notes/scripts/verify-agent-note-*.ts
-```
-
-> ⚠️ **照抄上面两行会得到一条恒绿门禁。** 三个脚本在**空集合**上都 `exit 0`，只回答
-> 「已有笔记合不合规」，不回答「有没有笔记」。要么在自己 CI 里补一步「至少一篇」的前置
-> 判断，要么直接用 `tools/verify-notes.mjs`（空树报 `NO_NOTES_TREE`，有测试与故障注入守着）。
+第一项检查非空笔记树、格式与归档。后两项检查暂存区的变更覆盖和新增笔记关系。
+普通项目文档、自引用不等于另一篇决策；确实独立才写 `Independent: <原因>`。
+其他项目应在自己的 CI 配置这些检查，不要把仅校验已有文件的上游脚本当作非空检查。
 
 ## 上游合并
 
@@ -238,54 +181,27 @@ node --test tools/*.test.mjs && node tools/fault-injection.mjs
 
 ### 项目内副本：只提示，不擅自改（`/agent-notes sync-skill`）
 
-除了插件自带那份，**项目仓库里通常还有一份** `.agents/skills/agent-notes/`
-（被项目 git 跟踪，供项目自己的 CI 门禁使用）。插件自更新**只管自己那份**。
+`/agent-notes sync-skill` 预览项目配套，确认后才用 `--yes` 写入。项目副本由项目维护，
+不会随内置技能更新；两种配套入口保留执行期修正，跳过未知本地修改、额外文件及插件版本标记。
+遇到冲突需核对差异并手动合并，不能仅凭文件不同就判为旧版。
 
-为什么不去自动改项目那份：它属于项目仓库的正式内容。插件擅自改写会
+#### 核对项目实际使用的脚本
 
-- 让用户的 `git status` 突然变脏；
-- 让本地与 CI 跑不同版本的校验脚本；
-- 往项目仓库里注入意料之外的改动。
-
-所以这里是**检测 + 提示 + 用户确认**：
-
-1. 开关打开时，插件比对项目副本与内置版本；落后就在注入的规范末尾追加一段提示，
-   明确要求模型**先问用户**，而不是自己动手；
-2. 用户同意后跑 `/agent-notes sync-skill` —— 默认只打印差异（预览），
-   加 `--yes` 才真的落盘；
-3. 项目里多出来的文件（内置版本没有的）**不会被删除**，那是项目自己的东西。
-
-#### CI 不用单独同步
-
-项目 CI 的调用链是：
-
-```
-ci.yml → npm run verify-notes → tsx .agents/skills/agent-notes/scripts/*.ts
+```sh
+node tools/configure-notes-gate.mjs --root <项目目录> --dry-run
 ```
 
-`ci.yml` 里只写 `npm run verify-notes`，**不含版本号或文件清单**。所以同步脚本目录
-就等于更新了 CI 实际执行的校验逻辑，`ci.yml`、`package.json`、`.github/` 都不用改。
+配套工具沿用项目现有布局，包括旧式 `.agents/notes-scripts/`。同步后在该项目运行自己的 CI 入口验证。
 
-这些脚本**零外部依赖**，只用 `node:` 内置模块，换版本不会引入新 npm 包。
+### 内置技能的后台更新
 
-### 技能副本会自己更新（异步，不阻塞启动）
+默认启动时异步检查，插件配置 `autoUpdate: false` 可禁用自动联网。`/agent-notes status`
+显示开关与本次加载以来最近结果。显式 `check-update` 仍会联网核验，但不改任何副本。
 
-`skills/agent-notes` 是 vendored 副本。为了让已安装的插件不必手动同步，插件在
-`apply` 时**后台**拉一次本仓库的技能目录（`lib/self-update.js`）：
-
-- **绝不阻塞启动**：`scheduleSkillUpdate()` 是 fire-and-forget，网络再慢也不拖慢
-  `apply`。代价是启动那一刻技能可能还是旧的。
-- **失败静默**：断网、CDN 不可达、任何文件拉不到 → 整批放弃，**保留现有副本**。
-  技能旧一点可以接受，不可用不行。
-- **原子写入**：逐文件写 `.tmp` 再 `rename`，中途失败不留半套内容。
-- **内容相同不写盘**：避免每次启动都改 mtime、触发无谓的热替换。
-- **热替换**：真的写入新内容后调宿主的 `SkillProviderControl.invalidate()`，
-  宿主丢弃缓存并通知消费者重新取，模型下次加载即新内容。
-
-为什么从**本仓库**拉而不是原始上游：本仓库跟随原始上游合并，等于多一层人工审核
-——原始上游改坏了可以在这里挡掉。来源常量在 `UPDATE_SOURCE`。
-
-关掉它：把 `lib/index.js` 里的 `scheduleSkillUpdate(...)` 调用删掉即可（或按需加配置项）。
+只用本仓 `main` 发现版本；用同一发布标签的版本、清单和摘要核对本地文件。
+标签未就绪、版本回退、下载或校验失败均不安装。有差异才下载整批，验证后只写变化项，
+最后更新标记并通知宿主刷新技能。写失败逆序恢复；若恢复失败，检查技能目录旁
+`.an-skill-update-*` 内保留的备份。这不是跨文件原子切换，也不保证断电恢复。
 
 ### 侧边栏（dsh-better-sidebar）
 
@@ -309,15 +225,7 @@ ci.yml → npm run verify-notes → tsx .agents/skills/agent-notes/scripts/*.ts
 
 - 自动合并上游后会 `minor` 递增（`0.2.0` → `0.3.0`）并打 `vX.Y.Z` tag；
 - 手动发布用 `node tools/bump-version.mjs [patch|minor|major]`；
-- 版本号同时是**自更新的快速探针**：插件启动时只读一个 1.8 KB 的
-  `package.json` 判断版本变没变，变了才去拉 21 个技能文件。
-
-实测提速：冷启动（拉全部文件）约 2028 ms，热启动（版本未变）约 79 ms，
-**25.7 倍**，且热路径不产生任何文件请求。
-
-> 为什么不用 commit SHA 做探针：试过 jsDelivr 的 `resolved` 端点（对本仓库返回
-> `version: null`）、jsDelivr 版本列表（新 tag 迟迟不收录）、GitHub API `/tags`
-> （未认证 60 次/小时就 403）。三条都不通，只有读 `package.json` 稳。
+- 自动检查即使版本相同也核对文件摘要，不再只信本地标记。
 
 ### 上游会自动合并进来（不再需要手动跑）
 
@@ -363,7 +271,7 @@ npm test                       # 行为测试（真跑子进程、真写文件�
 npm run gate:fault-injection   # 证明门禁会红，而不是恒绿
 npm run verify                 # 包自检：清单 / patch / 零依赖 / 双语文档与徽标 / vendored 与上游哈希
 npm run sync:check             # 上游是否已漂移：副本与钉住 ref 是否逐字相同（会真变红）
-npm run evidence               # 实机证据：用 DSH 自带的真实 SkillRegistry 验证注册
+npm run evidence               # 真实 DSH 服务：技能、命令、作用域、提示和工具执行；隔离会话样本
 npm run check                  # 全部纯本地门禁串跑（提交后跑这个）
 npm run check:full             # check + evidence（需本机 DSH）
 npm run hooks:install          # 装 commit-msg 钩子：每个 clone 跑一次，此后漏写笔记会被当场拦下
@@ -391,7 +299,7 @@ npm run doc:budget             # 文档字数预算（超了会红，提示压�
 - `lib/` 下只用 node 内建模块（浏览器半边与宿主半边都是）；
 - 工具用**裸对象**注册（DSH 接受原始 `ToolDefinition`，MCP 工具就这么进来）。
 
-谁往 `lib/` 里加了 `@deepseek-ai/*` import，`tools/verify-plugin.mjs` 的自检立刻红。唯一运行时依赖 `mdast-util-from-markdown` 只被 `tools/` 下的校验脚本使用，不参与插件运行时。
+`lib/` 禁止引入 `@deepseek-ai/*`；已有依赖 `mdast-util-from-markdown` 用于校验脚本和按需加载的笔记查询。
 
 ## 组件
 
@@ -404,6 +312,8 @@ npm run doc:budget             # 文档字数预算（超了会红，提示压�
 | `lib/policy.js` | 注入的规范文本 |
 | `lib/commands.js` | `/agent-notes` 命令 |
 | `lib/tools.js` | `agent_notes_gate` / `agent_notes_status` 工具 |
+| `lib/sessions.js`、`lib/query-tools.js` | 自动模式、会话工具和生命周期 |
+| `lib/knowledge.js`、`lib/health.js`、`lib/reminders.js` | 历史检索、只读诊断与提醒 |
 | `skills/agent-notes/` | vendored 上游内容（SKILL.md、references、templates、scripts、assets） |
 | `tools/` | 上游合并、自检、故障注入、测试（校验脚本在此） |
 
@@ -412,7 +322,7 @@ npm run doc:budget             # 文档字数预算（超了会红，提示压�
 - **看板模板引 Google Fonts 外链**，离线环境下会退化到系统字体；功能不受影响。
 - 上游内容同步依赖 jsDelivr 可访问；不可达时 `sync` 会明确失败而不是静默跳过。
 - DSH 处于 developer preview，宿主 API 若变更需跟随。
-- 会话开关按**会话 id**持久化；会话被删除后其覆盖项仍留在状态文件中，目前不做 GC。
+- 仅在宿主通知永久删除时清理会话覆盖。归档、关闭会话或漏收通知不会清理。
 - 宿主仓库的 CI 接入需自行配置；插件不代为修改仓库。
 
 ## 许可

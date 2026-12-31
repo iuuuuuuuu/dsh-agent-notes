@@ -27,6 +27,8 @@ Status: implemented
 
 ## Decision
 
+被检快照及有效链接的判定见[笔记关系解析](../bug-fix/2026-12-31-note-relations.md)。
+
 把这些规则里**能机械化的最低要求**做成门禁：新增笔记必须满足其一。
 
 | 路径 | 含义 |

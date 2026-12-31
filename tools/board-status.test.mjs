@@ -6,6 +6,8 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { registerBoardRoutes } from '../lib/board-route.js';
+import { MARKDOWN_TABLE_PATCH_ID } from '../lib/board-markdown.js';
 import { mountHarness } from './harness.mjs';
 
 function writeNote(root) {
@@ -34,10 +36,11 @@ async function listen(t, dir, config = {}) {
     server.close(resolve);
     server.closeAllConnections();
   }));
-  return async (path) => {
+  return async (path, expectedStatus = 200) => {
     const response = await fetch(`http://127.0.0.1:${server.address().port}/agent-notes/${path}`);
-    assert.equal(response.status, 200);
+    assert.equal(response.status, expectedStatus);
     assert.equal(response.headers.get('cache-control'), 'no-store');
+    if (response.headers.get('content-type').includes('text/html')) return response.text();
     return response.json();
   };
 }
@@ -67,6 +70,26 @@ test('status: 旧式 notes-scripts 项目显示；空目录不显示；会话 cw
   assert.equal((await call('status?session=notes-session')).available, true, '同会话写回首篇无需重启');
 });
 
+test('status: 会话已加载但工作树已删除，拒绝使用客户端可读的旧目录', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'an-moved-worktree-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const call = await listen(t, dir);
+  const old = join(dir, 'notes-project');
+  writeNote(join(old, '.agents', 'notes'));
+  const query = '?session=plain-session&cwd=' + encodeURIComponent(old);
+  assert.equal((await call('status?session=notes-session')).available, true);
+  assert.equal((await call('board' + query)).total, 0);
+  rmSync(join(dir, 'plain-project'), { recursive: true });
+  assert.equal((await call('status' + query)).available, false);
+  const ui = await call('ui' + query, 409);
+  assert.match(ui, /NO_NOTES_ROOT/);
+  assert.match(ui, /切换到有效的本地项目/);
+  assert.ok(!ui.includes(old));
+  for (const endpoint of ['data', 'board', 'note']) {
+    assert.equal((await call(endpoint + query, 409)).reason, 'NO_NOTES_ROOT');
+  }
+});
+
 test('status: 配置覆盖的笔记根与 board 一致，不因默认目录空而隐藏', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'an-custom-status-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
@@ -76,4 +99,96 @@ test('status: 配置覆盖的笔记根与 board 一致，不因默认目录空�
   writeNote(notesRoot);
   assert.equal((await call('status?session=notes-session')).available, true);
   assert.equal((await call('board?session=notes-session')).total, 1);
+  assert.equal((await call('data?session=notes-session')).notes[0].customRoot, true);
+});
+
+test('status: 指向另一仓库标准同名目录的显式覆盖仍是自定义根', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'an-other-status-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const notesRoot = join(dir, 'other', '.agents', 'notes');
+  writeNote(notesRoot);
+  const call = await listen(t, dir, { notesRoot });
+  const payload = await call('data?session=notes-session');
+  assert.equal(payload.notes[0].customRoot, true);
+  assert.equal(payload.notes[0].sourceRoot, notesRoot);
+});
+
+test('data: 首屏基线、条件应答、旧客户端及正文非展示段落变更', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'an-live-revision-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const call = await listen(t, dir);
+  const notes = join(dir, 'notes-project', '.agents', 'notes');
+  const file = writeNote(notes);
+  const change = text => writeFileSync(file, '# Agent Note: 同名\n\nStatus: implemented\n\n## Problem\n示例\n\n## Verification\n' + text);
+  change('第一版');
+  const ui = await call('ui?session=notes-session');
+  assert.ok(ui.includes('id="' + MARKDOWN_TABLE_PATCH_ID + '"'), '真实 /ui 必须同时包含 Markdown 表格补丁');
+  const initial = ui.match(/window\.__agentNotesRevision = '([a-f0-9]{16})';/)[1];
+  const inline = JSON.parse(ui.match(/window\.__INLINE_DATA__ = (.+);\n<\/script>/)[1]);
+  assert.ok(inline[0].rawBody.includes('第一版'));
+  assert.equal(inline[0].sourceRoot, notes);
+  assert.equal(inline[0].currentWorktree, true);
+  assert.equal(inline[0].customRoot, false);
+  const url = 'data?session=notes-session';
+  const older = await call(url);
+  assert.equal(older.revision, initial);
+  assert.equal(older.notes[0].rawBody.split('\n').length, 3);
+  assert.deepEqual(await call(url + '&revision=' + initial), { revision: initial, unchanged: true });
+  change('第二版');
+  const update = await call(url + '&revision=' + initial);
+  assert.notEqual(update.revision, initial, '全文在瘦身前计入指纹');
+  assert.deepEqual(update.notes, older.notes, '只改展示字段以外的内容，证明不是裁剪后的字段造成指纹差异');
+  rmSync(file);
+  const empty = await call(url + '&revision=' + update.revision);
+  assert.notEqual(empty.revision, update.revision);
+  assert.deepEqual(empty.notes, []);
+  assert.deepEqual(await call(url + '&revision=' + empty.revision), { revision: empty.revision, unchanged: true });
+});
+
+test('显式拒绝的会话不使用客户端本地 cwd，未加载会话仍可兜底', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'an-remote-board-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  writeNote(dir);
+  const server = createServer();
+  let fallbacks = 0;
+  registerBoardRoutes({ inject(_, mount) { mount({ webServer: { register({ handler }) { server.on('request', handler); } } }); } }, {
+    notesRootFor: id => id === 'remote' ? [] : undefined,
+    notesRootsForCwd: () => { fallbacks++; return [dir]; }
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => new Promise(resolve => { server.close(resolve); server.closeAllConnections(); }));
+  const base = `http://127.0.0.1:${server.address().port}/agent-notes/`;
+  for (const endpoint of ['ui', 'data', 'board', 'note']) {
+    const res = await fetch(base + endpoint + '?session=remote&cwd=' + encodeURIComponent(dir));
+    assert.equal(res.status, 409);
+    assert.match(await res.text(), /REMOTE_SESSION_CWD/);
+  }
+  assert.equal(fallbacks, 0);
+  const local = await fetch(base + 'data?session=loading&cwd=' + encodeURIComponent(dir));
+  assert.equal((await local.json()).notes.length, 1);
+  assert.equal(fallbacks, 1);
+});
+
+test('ui: 读取异常与资源缺失保留 500/503，错误页可重试且不暴露路径', async t => {
+  const server = createServer();
+  const fail = () => { throw new Error('read failed at ' + tmpdir()); };
+  registerBoardRoutes({ inject(_, mount) { mount({ webServer: { register({ handler }) { server.on('request', handler); } } }); } }, {
+    notesRootFor: id => id === 'exception' ? fail() : [tmpdir()],
+    readBoardHtml: fail
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => new Promise(resolve => { server.close(resolve); server.closeAllConnections(); }));
+  for (const [session, status] of [['exception', 500], ['asset', 503]]) {
+    const res = await fetch(`http://127.0.0.1:${server.address().port}/agent-notes/ui?session=${session}`);
+    assert.equal(res.status, status);
+    assert.ok(res.headers.get('content-type').includes('text/html'));
+    assert.equal(res.headers.get('cache-control'), 'no-store');
+    const page = await res.text();
+    assert.match(page, /笔记看板暂时读不到/);
+    assert.match(page, /<button[^>]+>重试<[/]button>/);
+    assert.doesNotMatch(page, /read failed|agent-notes-board.html/);
+    assert.ok(!page.includes(tmpdir()));
+  }
 });

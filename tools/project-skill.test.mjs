@@ -20,6 +20,7 @@ import {
   projectUsesNotes
 } from '../lib/project-skill.js';
 import { POLICY_MARKERS, buildPolicyText } from '../lib/policy.js';
+import { patchVendoredScript } from '../lib/vendored-patch.js';
 
 /** 造一个带项目副本的临时项目目录。 */
 function makeProject() {
@@ -32,10 +33,15 @@ function makeProject() {
      这类「本机能过」的缺陷最难查，所以显式补上。 */
   mkdirSync(dirname(target), { recursive: true });
   cpSync(BUNDLED_SKILL_DIR, target, { recursive: true });
+  const format = 'verify-agent-note-format.ts';
+  const path = join(target, 'scripts', format);
+  const patch = patchVendoredScript(format, readFileSync(path, 'utf8'));
+  assert.deepEqual(patch.missed, []);
+  writeFileSync(path, patch.code);
   return { dir, target };
 }
 
-test('project-skill: 副本与内置一致时不提示', () => {
+test('project-skill: 与应用补丁后的内置目标一致时不提示', () => {
   const { dir } = makeProject();
   try {
     const info = inspectProjectSkillCopy(dir);
@@ -114,11 +120,11 @@ test('project-skill: dryRun 不写盘，--yes 才真写', () => {
   const { dir, target } = makeProject();
   try {
     const skill = join(target, 'SKILL.md');
-    writeFileSync(skill, '# 旧内容\n', 'utf8');
+    rmSync(skill);
 
     const preview = syncProjectSkillCopy(dir, { dryRun: true });
     assert.ok(preview.written.includes('SKILL.md'), '预览应列出待写文件');
-    assert.equal(readFileSync(skill, 'utf8'), '# 旧内容\n', '预览绝不能写盘');
+    assert.equal(existsSync(skill), false, '预览绝不能写盘');
 
     const applied = syncProjectSkillCopy(dir, {});
     assert.ok(applied.written.includes('SKILL.md'), '落盘应列出已写文件');
@@ -132,6 +138,64 @@ test('project-skill: dryRun 不写盘，--yes 才真写', () => {
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('project-skill: 原始格式脚本需要补丁，不把本地正文、模板、脚本或运行标记当成待覆盖文件', () => {
+  const { dir, target } = makeProject();
+  try {
+    const format = 'scripts/verify-agent-note-format.ts';
+    const original = readFileSync(join(BUNDLED_SKILL_DIR, format));
+    writeFileSync(join(target, format), original);
+    const forks = ['SKILL.md', 'assets/agent-notes-board.html', 'references/archiving.md',
+      'scripts/archive-agent-note.ts', 'templates/implemented.md'];
+    for (const rel of forks) writeFileSync(join(target, rel), `项目自定义：${rel}`);
+    writeFileSync(join(target, '.synced-version'), 'local-only');
+    const preview = syncProjectSkillCopy(dir, { dryRun: true });
+    assert.deepEqual(preview.written, [format]);
+    assert.deepEqual(preview.protected, forks);
+    assert.deepEqual(preview.kept, []);
+    assert.deepEqual(readFileSync(join(target, format)), original, '预览不改原文');
+    const applied = syncProjectSkillCopy(dir);
+    assert.deepEqual(applied, preview);
+    assert.match(readFileSync(join(target, format), 'utf8'), /blankInlineCode/);
+    for (const rel of forks) assert.equal(readFileSync(join(target, rel), 'utf8'), `项目自定义：${rel}`);
+    assert.equal(readFileSync(join(target, '.synced-version'), 'utf8'), 'local-only');
+    const after = inspectProjectSkillCopy(dir);
+    assert.deepEqual(after.changed, forks);
+    assert.deepEqual(after.protected, forks);
+    assert.match(buildDriftHint(after), /保留/);
+    assert.deepEqual(syncProjectSkillCopy(dir).written, [], '仅有本地分叉时不写');
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('project-skill: 旧名只剩部分门禁时也原地补齐，不另建目录', () => {
+  const root = mkdtempSync(join(tmpdir(), 'an-partial-'));
+  try {
+    const skill = join(root, '.agents', 'skills', 'write-notes-like-deepseek');
+    mkdirSync(join(skill, 'scripts'), { recursive: true });
+    const local = join(skill, 'scripts', 'verify-archived-agent-notes.ts');
+    writeFileSync(local, '// 项目归档规则');
+    const result = syncProjectSkillCopy(root);
+    assert.equal(result.projectDir, skill);
+    assert.deepEqual(result.protected, ['scripts/verify-archived-agent-notes.ts']);
+    assert.equal(readFileSync(local, 'utf8'), '// 项目归档规则');
+    assert.equal(existsSync(join(root, PROJECT_SKILL_REL)), false);
+    assert.match(readFileSync(join(skill, 'scripts', 'verify-agent-note-format.ts'), 'utf8'), /blankInlineCode/);
+    assert.deepEqual(syncProjectSkillCopy(root).written, []);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('project-skill: 未给绝对工作目录、空壳或插件自身的包布局均不得创建项目副本', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'an-no-fallback-'));
+  try {
+    mkdirSync(join(dir, PROJECT_SKILL_REL), { recursive: true });
+    writeNoteSkill(dir, 'skills/agent-notes');
+    for (const cwd of [undefined, '', '.', dir]) {
+      assert.equal(inspectProjectSkillCopy(cwd).present, false);
+      assert.deepEqual(syncProjectSkillCopy(cwd).written, []);
+    }
+    assert.equal(existsSync(join(dir, PROJECT_SKILL_REL, 'SKILL.md')), false);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
 test('policy: 带提示时规范仍完整，只是追加一段', () => {

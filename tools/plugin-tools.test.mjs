@@ -23,7 +23,7 @@ import { createNotesService } from '../lib/notes.js';
 /**
  * 造一个能承载工具的假 ctx，返回按名字索引的工具表。
  *
- * @param {{enabled?: boolean, notesRoot?: string, sessionCwd?: string}} [options] 选项。
+ * @param {{enabled?: boolean, notesRoot?: string, sessionCwd?: string|Function, workingDirectory?: any}} [options] 选项。
  * @returns {{tools: Record<string, any>, dir: string, state: any, cleanup: () => void}} 结果。
  */
 function mount(options = {}) {
@@ -34,12 +34,13 @@ function mount(options = {}) {
   const registered = new Map();
   const ctx = {};
   /**
-   * `sessions` 服务是 resolveTargetCwd 的唯一 cwd 来源。
+   * `sessions` 提供原始会话，`workingDirectory` 提供切换后的目录。
    * 实测踩过：不给它，所有工具都返回 NO_SESSION_CWD ——
    * 那**不是缺陷**（插件的设计就是「宁可报错也不猜 process.cwd()」），
    * 而是这个 mock 必须提供的依赖。
    */
   ctx.get = (name) => {
+    if (name === 'workingDirectory') return options.workingDirectory;
     if (name !== 'sessions') return undefined;
     return {
       get: () => {
@@ -246,6 +247,34 @@ test('tools: status 返回真实的开关与笔记树概况', async () => {
   } finally {
     box.cleanup();
   }
+});
+
+test('tools: 切换工作树后子目录的状态、计数、校验结果同根，显式 cwd 仍可覆盖', async (t) => {
+  let cwd;
+  const box = mount({ sessionCwd: () => box.dir, workingDirectory: { get: () => cwd } });
+  t.after(box.cleanup);
+  const repo = join(box.dir, '工作树');
+  seedRepo(box.dir, false);
+  seedRepo(repo);
+  cwd = join(repo, 'lib');
+  mkdirSync(cwd);
+  const root = join(repo, '.agents', 'notes');
+  const status = await box.tools.agent_notes_status.execute({}, exec());
+  assert.equal(status.cwd, cwd);
+  assert.equal(status.notesRoot, root);
+  assert.deepEqual(status.counts, { implemented: 1 });
+  const result = await box.tools.agent_notes_gate.execute({ gate: 'tree' }, exec());
+  assert.equal(result.repoRoot, repo);
+  assert.equal(result.notesRoot, root);
+  assert.equal(result.noteCount, 1);
+  assert.equal(result.passed, true);
+  assert.match(result.results[0].stdout, /ok: 1 note\(s\)/);
+  const other = await box.tools.agent_notes_gate.execute({ cwd: box.dir }, exec());
+  assert.equal(other.passed, false);
+  assert.equal(other.repoRoot, box.dir);
+  assert.equal(other.noteCount, 0);
+  cwd = box.dir;
+  assert.equal((await box.tools.agent_notes_status.execute({}, exec())).notesExist, false);
 });
 
 test('tools: status 在没有会话 cwd 时如实说「不知道」，不指向 process.cwd()', async () => {

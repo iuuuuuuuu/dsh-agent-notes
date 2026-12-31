@@ -2,6 +2,8 @@
 
 Status: implemented
 
+> 仅宿主页可见时探测入口，切换与超时会取消请求，见[入口请求生命周期](2026-12-31-board-availability-lifetime.md)。
+
 > 空文档不能仅凭 iframe 的 load 判成功，恢复及桌面白屏处理见
 > [空 iframe 恢复](2026-11-20-board-recovers-empty-iframe.md)。本篇接入判据与 cwd 规则保持。
 

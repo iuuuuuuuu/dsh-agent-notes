@@ -2,6 +2,8 @@
 
 Status: implemented
 
+> [嵌入看板交互](../bug-fix/2026-12-31-board-hosted-view.md)补充窄屏搜索和筛选的可点击性约束。
+
 > 同域：本篇解决**窄屏布局**。**抽屉滚动**见
 > [../bug-fix/2026-10-18-drawer-scroll-and-double-scrollbar.md](../bug-fix/2026-10-18-drawer-scroll-and-double-scrollbar.md)，
 > 上游修好后删掉重复注入的决定见

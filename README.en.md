@@ -19,40 +19,14 @@ This plugin makes the rules **hard to walk around**: same repository as the code
 
 ## Install
 
-```sh
-# From a local directory (during development)
-dsh plugin add --profile <your-profile> /path/to/dsh-agent-notes
+In DSH plugin management, add this repository as a local directory or use the GitHub source:
 
-# Or from GitHub
-dsh plugin add --profile <your-profile> github:iuuuuuuuu/dsh-agent-notes
+```
+github:iuuuuuuuu/dsh-agent-notes
 ```
 
-> **`plugin add` writes the dependency but does NOT enable the plugin.** Verified
-> behavior: it records the package name in `profiles/<profile>/package.json`
-> `dependencies`, but leaves `dsh.profile.bundles` untouched — and DSH loads
-> plugins **layer by layer from `bundles`** (each layer reads that package's own
-> `cordis.patch.yml`). So after `add` alone the plugin is installed but never
-> runs, and `--dump-config` won't show it.
->
-> Add the package name to `bundles` yourself:
->
-> ```jsonc
-> // $DSH_HOME/profiles/<your-profile>/package.json
-> "dsh": {
->   "profile": {
->     "bundles": [
->       "@deepseek-ai/dsh-base",
->       "@deepseek-ai/dsh-web-app",
->       "dsh-agent-notes"        // ← add this line
->     ]
->   }
-> }
-> ```
->
-> Then **restart DSH**. To confirm it actually loaded, `dsh --profile <your-profile> --dump-config`
-> should contain `# == dsh-agent-notes` and `- id: agent-notes`. Present in
-> dependencies but absent from `bundles` produces **no startup error** while the
-> plugin silently does nothing — the easiest step to get wrong.
+Check that `@iuuuuuuuu/agent-notes` is enabled. After any restart requested by the host,
+run `/agent-notes status` to verify registration and the target repository. No manual profile edit is needed.
 
 ## Usage
 
@@ -63,108 +37,66 @@ dsh plugin add --profile <your-profile> github:iuuuuuuuu/dsh-agent-notes
 /agent-notes reset           Clear this session's override, returning to the global default
 /agent-notes init            Scaffold .agents/notes in the current repository
 /agent-notes gate            Run the real gates (also: gate tree / gate format / gate archived)
+/agent-notes check-update    Check the bundled skill online without installing changes
 ```
 
-### Off by default
+### Session controls
 
-After installing, **both new and existing sessions start with the policy off** —
-turn it on when you need it (click the chip, or `/agent-notes on`). Installing the
-plugin therefore never silently changes the behavior of sessions you already have.
-
-To enable it everywhere, either:
+The default `mode: auto` adds a short policy for projects with a note or matching skill and one line
+of guidance elsewhere. Use `always` or `off` to force or disable it. When mode is omitted, legacy
+`enabled: true/false` maps to always/off. Session `on/off` overrides global settings, which override
+plugin config. `reset` restores inheritance; `reset --global` restores config. Use `/agent-notes help`
+for commands. There is no composer button.
 
 ```
-/agent-notes on --global        # change the global default at runtime, persisted
+/agent-notes off --global
+/agent-notes on --global
 ```
 
-or set `enabled: true` in the plugin config (only for the profile that carries it).
+### The board follows the repository
 
-A session override wins over the global default: once you turn a session off, later
-global changes won't affect it.
+The Notes tab appears for a matching project skill or notes in the repository’s worktrees.
+An empty notes directory is not enough. This is independent of policy settings. The host checks
+for a first note while visible, pauses in the background and retries timed-out requests.
 
-### On by default, no toggle button
+### Notes board: sources and refresh
 
-**Installed means on**: the plugin ships the note skill and the session policy
-enabled, with nothing to click first.
+Conversation and sidebar tabs use the bundled UI. Search, filters and in-text links open notes.
+For identical paths, the current worktree wins. The drawer lists sources, distinguishing copies
+from different contents. Code comments can be copied only for the default root of the current
+worktree. An empty project never restores a browser directory or loads sample notes.
 
-> As of 2026-11-12 the "● Agent notes" chip in the composer is **gone**. It turned
-> "does this repo use notes?" into a per-session chore, when most of the time that
-> is a fact about the repository, not a choice the user makes each session. You can
-> still turn it off: plugin config `enabled: false`, or `/agent-notes off` in a
-> session.
+While visible, the board checks a content fingerprint about every four seconds. Only changes
+require the full display data. Returning triggers an immediate check; failures preserve the view
+and show retry feedback. The in-memory index is disposable; Markdown is authoritative. The host
+accepts an absolute client directory only while the session is loading, never for a remote or invalid worktree.
 
-**The Notes tab appears automatically** when the project has the matching skill or
-the board finds at least one standalone decision note. An empty `.agents/notes`
-directory does not count. Writing the first note makes the tab appear without a reload.
+### Search, related decisions and maintenance
 
-> Design note: the projection only folds the host's own `command/run` events —
-> **this plugin never writes to the session log**. It cannot: it has zero
-> `@deepseek-ai` dependencies, so `appendPluginRecord` is unreachable; and the
-> fallback `session.append('plugin:…')` was measured to write a crippled record
-> (`ignorable=undefined`, unreadable by `pluginRecordOf`) that looks successful
-> while polluting the log. Riding the command event sidesteps that entirely.
+The `agent-notes` skill loads on demand. `agent_notes_gate` runs real checks and `agent_notes_status`
+reports state. Five read-only tools are scoped to active local projects in automatic or explicit on mode:
 
-### Notes board: a "Notes" tab next to Conversation / Trajectory
+- `agent_notes_search` matches space-separated `query` terms and optional `lifecycle` and `cls` filters. Archives are opt-in.
+- `agent_notes_read` takes an `id` from the results and an optional `section`, such as `decision`.
+- `agent_notes_related` ranks repository-relative `files` by full path before topic words.
+- `agent_notes_assess` takes a `query` and `files`, suggests create, update, reference or skip, and lists up to three candidates. Workers send evidence to the lead for a single ownership decision.
+- `agent_notes_health` flags potential duplicates, proposals at least 90 days old, missing sources, empty templates, supersession and conflict wording for human review only.
 
-A **"Notes"** tab appears beside Conversation / Trajectory. It hosts the upstream
-board UI itself (four views: architecture baseline, evolution timeline, rejected-
-alternatives vault, decision directory) — **no hand-rolled UI**:
+Use `offset` and `limit` to page by item or by character. Related and assess use staged, unstaged and
+untracked Git paths when `files` is omitted. Outside Git or beyond 128 paths, supply explicit batches.
+These tools never write, archive or change gate outcomes.
 
-> The tab iframes the vendored upstream asset
-> `skills/agent-notes/assets/agent-notes-board.html`; the host only injects the
-> **current session repository's** notes into the `window.__INLINE_DATA__` slot the
-> board already provides.
->
-> Why: the upstream board is a mature 76K UI (cross-reference in-degree, causal
-> chains, multi-dimensional filters). Redrawing it by hand would look worse and drift
-> from upstream forever. Through an iframe, visuals and interaction follow upstream
-> updates; this plugin only maintains the data adapter (`buildInlineData`) plus one
-> prose-rendering patch: upstream `parseMarkdown` has no GFM table rule, and
-> `lib/board-markdown.js` adds exactly that one rule while every other block keeps the
-> upstream output verbatim.
-
-It reads **live disk content**, not a snapshot: the host registers read-only HTTP
-routes (`/agent-notes/ui`, `/agent-notes/board`, `/agent-notes/note`,
-`/agent-notes/health`) and re-reads on every activation.
-
-> Why not the session projection: a projection's `view` must be a **synchronous pure
-> function** over the folded session log — it cannot touch the filesystem (verified in
-> source: `view: state => wire.view(state)`).
->
-> Security boundary: fixed route paths only, reads confined to `notesRoot` with `..`
-> rejected, and a session whose notes root cannot be resolved gets **409** — never a
-> guessed path, never the process working directory.
-
-**Two injection hazards are covered by regression tests:**
-
-1. A note body containing `</script>` or `<!--` truncates the injected script block
-   (blank page, count stuck at 0). Every `<` in the JSON is emitted as `<`.
-2. Calling `String.replace` with a string replacement lets `$&` and `` $` `` in the
-   data expand as back-references, splicing raw HTML into the page. The replacement
-   must be a **function**.
-
-Once enabled, the model also gains:
-- an **`agent-notes` skill** — the full method, class rules, templates, and archival policy, loaded on demand;
-- an **`agent_notes_gate` tool** — runs the verify scripts and returns their **process exit code**, not a claim of compliance;
-- an **`agent_notes_status` tool** — current switch and note-tree overview;
-- a **session-scoped policy section** — injected only into sessions where the switch is on, leaving the global system prompt untouched.
+Successful source reads can trigger history hints for exact paths, prioritizing rejected options,
+supersession and compatibility. At most three hints per live session go through the host inbox with
+identifiers and titles, not source or note bodies. Set `reminders: false` to mute them, `injectPolicy: false`
+to disable policy and hints, or `registerTools: false` to disable tools.
 
 ### Which repository the tools act on
 
-`agent_notes_gate` and `agent_notes_status` default to **the current session's
-repository root** (from the session header's `cwd`, walking up to the directory
-containing `.git`). Pass `cwd` explicitly to override.
-
-**When the session has no working directory they fail loudly** — `passed: false`
-with `reason: "NO_SESSION_CWD"` — instead of falling back to the process working
-directory. That fallback is deliberately avoided: the DSH process cwd is **DSH's
-own installation directory**, which usually also has `.agents/notes` (DSH's own
-development notes). Falling back there would really run and really return green —
-while testing a completely different repository. That is a fake green, so we
-refuse to produce it.
-
-> So: if your session was created without a workspace, pass an explicit `cwd`
-> when running the gates.
+Commands and tools use the session’s current directory and the nearest enclosing Git root.
+Gates and counts cover the active checkout; the board can merge other worktrees. Same-directory
+references use full note identities. `agent_notes_gate` accepts an explicit `cwd`. A missing directory
+never selects the host process directory, and remote sessions do not run on the local host.
 
 ### The target repository need not be a Node project
 
@@ -216,25 +148,15 @@ The class set is closed (six): `feature`, `bug-fix`, `simplification`, `architec
 ## Gates: the exit code is the verdict
 
 ```sh
-node skills/agent-notes/scripts/verify-agent-note-tree.ts       # layout / class / filename / relative links
-node skills/agent-notes/scripts/verify-agent-note-format.ts     # header / required sections / alternatives / no proposal titles
-node skills/agent-notes/scripts/verify-archived-agent-notes.ts  # archive seals are append-only
+npm run notes:gate
+npm run notes:coverage
+npm run notes:supersession
 ```
 
-These gates are **proven to actually fail** by fault injection (see below). The plugin exposes the capability to the model, but **enforcement belongs in the host repository's CI**:
-
-```yaml
-# .github/workflows/verify-notes.yml (template: skills/agent-notes/templates/verify-notes.yml)
-- run: node skills/agent-notes/scripts/verify-agent-note-*.ts
-```
-
-> ⚠️ **Copying those two lines gives you a permanently green gate.** All three scripts `exit 0`
-> on an **empty set** and print `ok: 0 note(s) verified` — CI stays green when the notes tree
-> does not exist at all. They answer "are the existing notes compliant?", never "are there any
-> notes?". Either add your own "at least one note" precondition to CI, or reuse this repo's
-> `tools/verify-notes.mjs`: the `lib/notes.js` it calls classifies an empty tree as
-> `NO_NOTES_TREE` / `NO_NOTES_YET`, and that behaviour is held by regression tests and fault
-> injection.
+The first checks for a nonempty tree, format, and archive seals. The others check coverage and new
+note relations in the index. Ordinary documents and self-links are not other decisions. Use
+`Independent: <reason>` only for an independent decision. Wire CI in each project; upstream scripts
+that check existing notes do not require a nonempty tree.
 
 ## Upstream merging
 
@@ -285,67 +207,33 @@ node --test tools/*.test.mjs && node tools/fault-injection.mjs
 
 ### The in-project copy: hint only, never modified behind your back (`/agent-notes sync-skill`)
 
-Besides the bundled one, **a project repo usually carries its own copy** at
-`.agents/skills/agent-notes/` (git-tracked, used by that project's own CI gate). The
-self-update above **only manages the bundled copy**.
+Preview with `/agent-notes sync-skill`. Only use `--yes` after confirmation. Projects own their
+copies; bundled updates do not change them. Both setup paths preserve execution fixes and skip
+unknown local edits, extra files and the private plugin version marker. Review and merge conflicts
+by hand: a different file is not necessarily outdated.
 
-Why it does not touch the project copy automatically: that copy is part of the project
-repository. Rewriting it would
+#### Check which scripts the project actually uses
 
-- dirty the user's `git status` out of nowhere;
-- make local and CI run different versions of the verification scripts;
-- inject unexpected changes into the project repo.
-
-So the flow is **detect + hint + user confirmation**:
-
-1. When the switch is on, the plugin compares the project copy against the bundled one;
-   if it lags, a paragraph is appended to the injected policy that tells the model to
-   **ask the user first**, not to act on its own;
-2. On approval, run `/agent-notes sync-skill` — it prints a diff by default (preview);
-   add `--yes` to actually write;
-3. Files present only in the project are **never deleted** — they belong to the project.
-
-#### CI needs no separate sync
-
-The project CI chain is:
-
-```
-ci.yml → npm run verify-notes → tsx .agents/skills/agent-notes/scripts/*.ts
+```sh
+node tools/configure-notes-gate.mjs --root <project-directory> --dry-run
 ```
 
-`ci.yml` only says `npm run verify-notes` — **no version or file list**. So syncing the
-script directory updates exactly what CI executes; `ci.yml`, `package.json` and
-`.github/` need no changes.
+The setup utility follows existing layouts including legacy `.agents/notes-scripts/`. After syncing,
+run the project’s own CI entry point.
 
-Those scripts have **zero external dependencies** — only `node:` builtins and mutual
-imports — so a version bump cannot introduce a new npm package.
+### Background updates of the bundled skill
 
-### The bundled copy updates itself (async, never blocks startup)
+Checks run asynchronously at startup unless the plugin config sets `autoUpdate: false`.
+`/agent-notes status` shows the switch and most recent result since loading. An explicit
+`check-update` still checks online without writing either copy.
 
-`skills/agent-notes` is a vendored copy. So that an installed plugin does not need a
-manual sync, it pulls this repository's skill directory **in the background** on
-`apply` (`lib/self-update.js`):
-
-- **Never blocks startup**: `scheduleSkillUpdate()` is fire-and-forget; slow network
-  cannot delay `apply`. The tradeoff is that the copy may still be stale for the
-  instant right after startup.
-- **Fails silently**: offline, CDN unreachable, or any single file missing → the whole
-  batch is abandoned and **the existing copy is kept**. A slightly old skill is
-  acceptable; an unusable one is not.
-- **Atomic writes**: each file goes to `.tmp` then `rename`, so a mid-flight failure
-  never leaves half a tree.
-- **No rewrite when identical**: avoids touching mtime and firing a pointless hot swap
-  on every startup.
-- **Hot swap**: after actually writing new content it calls the host's
-  `SkillProviderControl.invalidate()`, which drops cached catalogs and notifies
-  consumers — the model sees the new text on its next load.
-
-Why pull from **this** repository rather than the original upstream: this repo merges
-from upstream, which adds a human review layer — if upstream breaks a rule, it can be
-blocked here. The source constant is `UPDATE_SOURCE`.
-
-To disable it, remove the `scheduleSkillUpdate(...)` call in `lib/index.js` (or gate it
-behind a config flag).
+Only version discovery uses this repository’s `main`. The matching release tag supplies
+the version, manifest and digests. Missing tags, downgrades, incomplete downloads and
+digest mismatches prevent installation. When local contents differ, the plugin downloads
+and verifies the full set, replaces only changed files, writes the marker last and refreshes
+the skill catalog. Write failures trigger rollback in reverse order. If recovery fails,
+inspect `.an-skill-update-*` backups next to the skill directory. This is not an atomic
+directory swap or a guarantee of recovery after power loss.
 
 ### Sidebar (dsh-better-sidebar)
 
@@ -373,17 +261,7 @@ Therefore:
 
 - the auto-merge bumps `minor` (`0.2.0` → `0.3.0`) and pushes a `vX.Y.Z` tag;
 - manual releases use `node tools/bump-version.mjs [patch|minor|major]`;
-- the version doubles as the **fast probe for self-update**: on startup the plugin reads
-  one 1.8 KB `package.json` to see whether the version changed, and only fetches the 21
-  skill files when it did.
-
-Measured: cold start (fetching every file) ~2028 ms, warm start (version unchanged)
-~79 ms — **25.7x**, and the warm path issues zero file requests.
-
-> Why not a commit SHA as the probe: jsDelivr's `resolved` endpoint returns
-> `version: null` for this repo, its version listing does not pick up new tags promptly,
-> and the GitHub API `/tags` endpoint 403s after 60 unauthenticated requests per hour.
-> Only reading `package.json` is reliable.
+- checks compare file digests even at the same version instead of trusting a local marker.
 
 ### Upstream merges in automatically (no more manual runs)
 
@@ -432,7 +310,7 @@ npm test                       # behavior tests (real subprocesses, real files)
 npm run gate:fault-injection   # prove the gates can go red rather than being always-green
 npm run verify                 # package self-check: manifest / patch / zero-dep / bilingual docs + badge / vendored-vs-upstream digests
 npm run sync:check             # has upstream drifted? bundled copy vs the pinned ref, byte for byte (really goes red)
-npm run evidence               # live evidence against DSH's own real SkillRegistry
+npm run evidence               # real DSH skills, commands, scopes, prompts and tool execution with an isolated session fixture
 npm run check                  # every purely local gate in sequence (run this before pushing)
 npm run check:full             # check + evidence (needs a local DSH)
 npm run hooks:install          # install the commit-msg hook: once per clone, after which a commit that should carry a note is stopped right there
@@ -460,7 +338,7 @@ This plugin **imports no `@deepseek-ai/*` package**: a profile's `node_modules` 
 - under `lib/`, only Node built-ins are used (both the browser half and the host half);
 - tools are registered as **plain objects** (DSH accepts a raw `ToolDefinition`; MCP tools arrive that way).
 
-Any `@deepseek-ai/*` import added under `lib/` turns `tools/verify-plugin.mjs` red. The single runtime dependency, `mdast-util-from-markdown`, is used only by the validation scripts under `tools/`, never on the plugin runtime path.
+`lib/` must not import `@deepseek-ai/*`. The existing `mdast-util-from-markdown` dependency is used for checks and loaded on demand by note queries.
 
 ## Components
 
@@ -473,6 +351,8 @@ Any `@deepseek-ai/*` import added under `lib/` turns `tools/verify-plugin.mjs` r
 | `lib/policy.js` | The injected policy text |
 | `lib/commands.js` | The `/agent-notes` command |
 | `lib/tools.js` | The `agent_notes_gate` / `agent_notes_status` tools |
+| `lib/sessions.js`, `lib/query-tools.js` | Auto mode, scoped tools and lifecycle |
+| `lib/knowledge.js`, `lib/health.js`, `lib/reminders.js` | History search, read-only diagnostics and hints |
 | `skills/agent-notes/` | Vendored upstream content (SKILL.md, references, templates, scripts, assets) |
 | `tools/` | Upstream merge, self-check, fault injection, tests |
 
@@ -481,7 +361,7 @@ Any `@deepseek-ai/*` import added under `lib/` turns `tools/verify-plugin.mjs` r
 - The **board template references external Google Fonts**, so offline use falls back to system fonts; functionality is unaffected.
 - Upstream syncing depends on jsDelivr reachability; when unreachable, `sync` fails loudly rather than skipping silently.
 - DSH is in developer preview. Host API changes may require follow-up.
-- Session switches persist **by session id**; after a session is deleted its override remains in the state file, and there is currently no GC.
+- Overrides are pruned only on permanent deletion events. Archiving, closing or missing a notification leaves them intact.
 - Host-repository CI wiring is left to you; the plugin does not modify repositories.
 
 ## License

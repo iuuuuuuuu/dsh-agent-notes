@@ -36,7 +36,8 @@ const NODE = process.execPath;
 function makeRepo() {
   const dir = mkdtempSync(join(tmpdir(), 'an-coverage-'));
   const git = (...args) => execFileSync('git', args, { cwd: dir, encoding: 'utf8', windowsHide: true });
-  git('init', '-q');
+  // 分叉用例从 main 创建 feature，不依赖开发者的 init.defaultBranch。
+  git('init', '-q', '-b', 'main');
   git('config', 'user.email', 'probe@example.test');
   git('config', 'user.name', 'probe');
   git('config', 'commit.gpgsign', 'false');
@@ -666,9 +667,6 @@ function makeDivergedRepo(opts = {}) {
   git('commit', '-q', '--no-verify', '-m', 'legacy-no-note: 接门禁之前的老提交');
   const legacyCommit = git('rev-parse', 'HEAD').trim();
 
-  /* 显式立一个叫 main 的基准分支：`git init` 的默认分支名可能是 master，
-     硬编码假设 main 会让 `checkout main` 直接报 pathspec 错误。 */
-  git('branch', '-f', 'main', 'HEAD');
   git('checkout', '-q', '-b', 'feature');
   let featureCommit;
   if (addFeatureCommit) {

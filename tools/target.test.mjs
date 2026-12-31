@@ -15,6 +15,9 @@
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { resolveTargetCwd, NO_CWD } from '../lib/target.js';
 
 /** 造一个假的 ctx：只有 get('sessions') 可用，其余抛错（模拟 Cordis 严格属性访问）。 */
@@ -29,9 +32,9 @@ function makeCtx(sessions) {
 
 test('target: 显式 cwd 优先，且不需要 sessions 服务', () => {
   const ctx = makeCtx(undefined);
-  const target = resolveTargetCwd(ctx, { agent: { id: 's1' } }, '  D:/repo/sub  ');
+  const target = resolveTargetCwd(ctx, { agent: { id: 's1' } }, `  ${tmpdir()}  `);
   assert.equal(target.ok, true);
-  assert.equal(target.cwd, 'D:/repo/sub');
+  assert.equal(target.cwd, tmpdir());
   assert.equal(target.source, 'argument');
 });
 
@@ -39,12 +42,12 @@ test('target: 省略 cwd 时取会话头里的 cwd（不是 process.cwd）', () 
   const ctx = makeCtx({
     get(id) {
       assert.equal(id, 's1');
-      return { header: { cwd: 'D:/work/flutter-spike' } };
+      return { header: { cwd: tmpdir() } };
     }
   });
   const target = resolveTargetCwd(ctx, { agent: { id: 's1' } }, undefined);
   assert.equal(target.ok, true);
-  assert.equal(target.cwd, 'D:/work/flutter-spike');
+  assert.equal(target.cwd, tmpdir());
   assert.equal(target.source, 'session');
   // 关键：绝不能是当前进程目录
   assert.notEqual(target.cwd, process.cwd());
@@ -55,8 +58,34 @@ test('target: Agent 没有 cwd 字段这件事本身（旧实现取错的地方�
   const exec = { agent: { id: 's1' } };
   assert.equal(exec.agent.cwd, undefined, 'Agent 上不该有 cwd —— 旧代码就是错在这里');
   // 但它依然能通过 sessions 拿到正确目录
-  const ctx = makeCtx({ get: () => ({ header: { cwd: 'D:/real-repo' } }) });
-  assert.equal(resolveTargetCwd(ctx, exec, undefined).cwd, 'D:/real-repo');
+  const ctx = makeCtx({ get: () => ({ header: { cwd: tmpdir() } }) });
+  assert.equal(resolveTargetCwd(ctx, exec, undefined).cwd, tmpdir());
+});
+
+test('target: 未记录项目时拒绝部署默认值；已移动的工作目录不是默认值', () => {
+  const exec = { agent: { id: 's1' } };
+  const session = { header: {} };
+  const wd = { defaultDirectory: tmpdir(), get: () => tmpdir() };
+  const ctx = { get: key => key === 'sessions' ? new Map([['s1', session]]) : wd };
+  assert.equal(resolveTargetCwd(ctx, exec).ok, false);
+  assert.equal(resolveTargetCwd(ctx, exec, '.').ok, false);
+  wd.get = () => fileURLToPath(new URL('..', import.meta.url));
+  assert.equal(resolveTargetCwd(ctx, exec, 'lib').cwd, join(wd.get(), 'lib'));
+  assert.equal(resolveTargetCwd(ctx, exec, tmpdir()).cwd, tmpdir());
+});
+
+test('target: 远程执行或读取目录异常不得使用会话头的本机目录', () => {
+  const exec = { agent: { id: 's1' } };
+  const session = { header: { cwd: tmpdir() } };
+  const wd = { host: () => ({ id: 'remote', cwd: tmpdir() }), get: () => tmpdir() };
+  const ctx = { get: key => key === 'sessions' ? new Map([['s1', session]]) : wd };
+  assert.equal(resolveTargetCwd(ctx, exec).reason, 'REMOTE_SESSION_CWD');
+  assert.equal(resolveTargetCwd(ctx, exec, tmpdir()).reason, 'REMOTE_SESSION_CWD');
+  wd.host = () => undefined;
+  wd.get = () => { throw new Error('unavailable'); };
+  assert.equal(resolveTargetCwd(ctx, exec).ok, false);
+  wd.get = () => '.';
+  assert.equal(resolveTargetCwd(ctx, exec).ok, false);
 });
 
 test('target: 会话没有 cwd 时必须失败，不许退回 process.cwd()', () => {
