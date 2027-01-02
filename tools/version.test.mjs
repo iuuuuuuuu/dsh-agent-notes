@@ -8,8 +8,10 @@
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { bump } from './bump-version.mjs';
@@ -31,11 +33,62 @@ test('version: 非法版本号必须抛错，不许猜', () => {
   assert.throws(() => bump('abc', 'patch'), /格式不合法/);
   assert.throws(() => bump('1.2', 'patch'), /格式不合法/);
   assert.throws(() => bump('', 'patch'), /格式不合法/);
+  assert.throws(() => bump('1.2.3-beta', 'minor'), /格式不合法/);
+  assert.throws(() => bump('01.2.3', 'minor'), /格式不合法/);
+  assert.throws(() => bump('1.2.3', 'typo'), /递增类型/);
+});
+
+test('version: 升版命令仅改三处根版本，输入不一致则拒绝写入', (t) => {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'an-bump-')));
+  t.after(() => {
+    assert.equal(dirname(realpathSync(dir)), realpathSync(tmpdir()));
+    rmSync(dir, { recursive: true, force: true });
+  });
+  mkdirSync(join(dir, 'tools'));
+  const cli = 'tools/bump-version.mjs';
+  copyFileSync(join(ROOT, cli), join(dir, cli));
+  const run = (...args) => spawnSync(process.execPath, [cli, ...args], { cwd: dir, encoding: 'utf8', windowsHide: true });
+  const pkg = { name: 'demo', version: '1.2.9' };
+  const indirect = { version: pkg.version, license: 'MIT' };
+  const lock = {
+    name: pkg.name, version: pkg.version, lockfileVersion: 3,
+    packages: { '': { ...pkg }, 'node_modules/sub': indirect }
+  };
+  const pkgPath = join(dir, 'package.json');
+  const lockPath = join(dir, 'package-lock.json');
+  writeFileSync(pkgPath, JSON.stringify(pkg));
+  assert.equal(run('minor').status, 1, '没有锁文件必须拒绝');
+  assert.equal(readFileSync(pkgPath, 'utf8'), JSON.stringify(pkg));
+  for (const invalid of [
+    { ...lock, version: '1.2.8' },
+    { ...lock, packages: { '': { version: '1.2.8' } } },
+    { ...lock, packages: {} }
+  ]) {
+    writeFileSync(lockPath, JSON.stringify(invalid));
+    const result = run('minor');
+    assert.equal(result.status, 1, result.stderr);
+    assert.match(result.stderr, /package-lock\.json/);
+    assert.equal(readFileSync(pkgPath, 'utf8'), JSON.stringify(pkg));
+    assert.equal(readFileSync(lockPath, 'utf8'), JSON.stringify(invalid));
+  }
+
+  writeFileSync(lockPath, JSON.stringify(lock));
+  for (const [args, version] of [[[], '1.2.10'], [['minor'], '1.3.0'], [['major'], '2.0.0']]) {
+    const result = run(...args);
+    assert.equal(result.status, 0, result.stderr);
+    assert.deepEqual(JSON.parse(readFileSync(pkgPath, 'utf8')), { ...pkg, version });
+    assert.deepEqual(JSON.parse(readFileSync(lockPath, 'utf8')), {
+      ...lock, version, packages: { ...lock.packages, '': { ...pkg, version } }
+    });
+  }
 });
 
 test('version: package.json 的版本号是合法的语义化版本', () => {
   const pkg = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8'));
   assert.match(pkg.version, /^\d+\.\d+\.\d+/, `版本号不合法: ${pkg.version}`);
+  const lock = JSON.parse(readFileSync(join(ROOT, 'package-lock.json'), 'utf8'));
+  assert.equal(lock.version, pkg.version, '锁文件顶层版本必须与包版本一致');
+  assert.equal(lock.packages[''].version, pkg.version, '锁文件根包版本必须与包版本一致');
 });
 
 test('version: 自更新用版本号做探针，且本地记录文件不进版本库', () => {
