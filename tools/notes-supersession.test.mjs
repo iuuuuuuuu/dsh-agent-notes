@@ -150,6 +150,48 @@ test('supersession: 用相对链接指向既有笔记 → 通过', () => {
   }
 });
 
+test('supersession: 译文链接核对快照中的主篇，不要求译文存在或使用笔记标题', () => {
+  const dir = makeRepo();
+  const folder = '.agents/notes/implemented/process';
+  try {
+    stageNote(dir, `${folder}/2026-01-01-old.zh.md`, '# 旧流程的中文译文');
+    stageNote(dir, `${folder}/2026-12-30-同批.md`, HEADER + '[译文](2026-01-01-old.zh.md)');
+    stageNote(dir, `${folder}/2026-12-31-引用.md`, HEADER + '[同批](../process/2026-12-30-同批.zh.md?lang=zh#问题)');
+    writeFileSync(join(dir, folder, '2026-01-01-old.md'), '# 工作区已不是笔记');
+    for (const { code, out } of runBoth(dir)) {
+      assert.equal(code, 0, out);
+      assert.ok(out.includes('：2 篇新笔记'), out);
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('supersession: 译文的笔记标题不能代替缺失或无效的主篇，也不能让自链通过', () => {
+  const dir = makeRepo();
+  const folder = '.agents/notes/implemented/process';
+  const cases = [
+    ['missing', '2026-12-31-old'], ['invalid', '2026-01-01-old'], ['self', '2026-12-31-self']
+  ];
+  try {
+    stageNote(dir, `${folder}/2026-01-01-old.md`, '# 普通说明');
+    stageNote(dir, '.agents/notes/implemented/feature/2026-12-31-old.md', HEADER + 'Independent: 同名但不同分类');
+    writeFileSync(join(dir, folder, '2026-12-31-old.md'), HEADER); // 只在工作区有同路径主篇。
+    const sources = cases.map(([name, target]) => {
+      const path = `${folder}/2026-12-31-${name}.md`;
+      stageNote(dir, `${folder}/${target}.zh.md`, HEADER);
+      stageNote(dir, path, HEADER + `[译文](./${target}.zh.md#问题)`);
+      return path;
+    });
+    for (const { code, out } of runBoth(dir)) {
+      assert.equal(code, 1, out);
+      for (const path of sources) assert.ok(out.includes(path), `${path} 未被点名：${out}`);
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('supersession: markdown 的三种合法链接写法都要认', () => {
   /* 实测确认过：原正则只认 `[a](b.md)`，漏掉后两种合法写法 ——
      于是「写了链接却被判没有」，而提示让人去加链接，他明明已经加了。
@@ -170,6 +212,33 @@ test('supersession: markdown 的三种合法链接写法都要认', () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  }
+});
+
+test('supersession: 文件名中的单层成对括号和编码写法等价，链接仍需闭合', () => {
+  const dir = makeRepo();
+  const folder = '.agents/notes/implemented/process';
+  const file = '2026-12-29-方案(二).md';
+  // 看板的 encodeURIComponent 样本只编码中文，另测显式编码的圆括号。
+  const names = [file, encodeURIComponent(file), file.replace('(', '%28').replace(')', '%29')];
+  try {
+    stageNote(dir, `${folder}/${file}`, HEADER + 'Independent: 另一项决定');
+    for (const [index, name] of names.entries()) {
+      stageNote(dir, `${folder}/2026-12-30-${index}.md`, HEADER + `[第二方案](./${name}?view=full#problem)`);
+    }
+    for (const { code, out } of runBoth(dir)) {
+      assert.equal(code, 0, out);
+      assert.ok(out.includes(`：${names.length + 1} 篇新笔记`), out);
+    }
+
+    const unclosed = `${folder}/2026-12-31-unclosed.md`;
+    stageNote(dir, unclosed, HEADER + `[缺结束括号](./${file}?view=full#problem`);
+    for (const { code, out } of runBoth(dir)) {
+      assert.equal(code, 1, out);
+      assert.ok(out.includes(unclosed), out);
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
 });
 

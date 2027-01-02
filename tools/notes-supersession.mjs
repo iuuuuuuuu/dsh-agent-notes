@@ -275,7 +275,8 @@ function escaped(text, index) {
 }
 
 function* relativeLinks(text) {
-  const pattern = /\[(?:\\.|[^\]\\\r\n])*\]\(\s*(?:<([^>\r\n]+)>|([^\s)]+))(?:\s+"[^"]*")?\s*\)/g;
+  // 普通目标可含单层成对括号，文件名里的右括号不是链接的结束符。
+  const pattern = /\[(?:\\.|[^\]\\\r\n])*\]\(\s*(?:<([^>\r\n]+)>|((?:[^\s()]|\([^\s()]*\))+))(?:\s+"[^"]*")?\s*\)/g;
   for (const match of text.matchAll(pattern)) {
     const i = match.index;
     if (escaped(text, i) || (text[i - 1] === '!' && !escaped(text, i - 1))) continue;
@@ -299,8 +300,9 @@ function declaresRelation(readNote, path) {
   const text = relationText(raw);
   const source = path.replace(/\.zh\.md$/, '.md');
   for (const href of relativeLinks(text)) {
-    const target = posix.join(posix.dirname(path), href);
-    if (target.replace(/\.zh\.md$/, '.md') === source || !isTarget(target, noteDirs)) continue;
+    // 译文不是独立笔记：自链、路径和标题都按同一快照里的主篇判断。
+    const target = posix.join(posix.dirname(source), href).replace(/\.zh\.md$/, '.md');
+    if (target === source || !isTarget(target, noteDirs)) continue;
     if (/^\uFEFF?# Agent Note[:：][ \t]*\S/.test(readNote(target) ?? '')) {
       return { ok: true, reason: `引用 ${target}` };
     }
