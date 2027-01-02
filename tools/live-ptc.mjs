@@ -123,17 +123,25 @@ export async function verifyPtc(loadFromDsh, root, project) {
       return step;
     }
 
-    function checkProjection({ session }, enabled, overridden) {
+    function checkProjection({ session }, enabled, overridden, global = null) {
       const view = ctx.sessionProjections.getProjections(session.readonlyView());
       assert.equal(view.error, undefined);
-      assert.deepEqual(view.values[PROJECTION_KEY], { enabled, session: overridden, global: null });
+      assert.deepEqual(view.values[PROJECTION_KEY], { enabled, session: overridden, global });
     }
 
-    const command = async (sample, rawInput) => {
-      // 只有执行器会追加 command/run；直接调 handler 无法证明投影随开关变化。
-      const execution = await commands.execute(sample.agent, `/${plugin.name} ${rawInput}`, [], AbortSignal.timeout(10000));
-      assert.equal(execution?.result.kind, 'success');
-      checkProjection(sample, rawInput === 'on', true);
+    const command = async (sample, rawInput, expected = { enabled: rawInput === 'on', session: true, global: null }) => {
+      // 快照会重新读镜像，不能证明宿主在命令成功后真的推送了它。
+      let last;
+      const stop = ctx.sessionProjections.onChanged((session, key, value) => {
+        if (session === sample.session && key === PROJECTION_KEY) last = value;
+      });
+      try {
+        const execution = await commands.execute(sample.agent, `/${plugin.name} ${rawInput}`, [], AbortSignal.timeout(10000));
+        assert.equal(execution?.result.kind, 'success');
+        assert.deepEqual(last, expected, `投影末帧：${rawInput}`);
+        assert.equal(createStateStore(ctx, stateFile).global() ?? null, expected.global);
+        checkProjection(sample, expected.enabled, expected.session, expected.global);
+      } finally { stop(); }
     };
     const override = ({ agent }) => createStateStore(ctx, stateFile).session(agent);
     active = mount(plugin, { stateFile, skillDir: join(root, 'skill'), autoUpdate: false });
@@ -147,6 +155,9 @@ export async function verifyPtc(loadFromDsh, root, project) {
     await runProgram(ctx, target, toolStep, project);
     assert.equal(plain.inbox.length, 0);
 
+    await command(target, 'off --global', { enabled: false, session: false, global: false });
+    await command(target, 'on --global', { enabled: true, session: false, global: true });
+    await command(target, 'reset --global', { enabled: true, session: false, global: null });
     await command(target, 'off');
     assert.equal(override(target), false);
     await examine(target, 'off');

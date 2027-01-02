@@ -19,15 +19,30 @@ import { fileURLToPath } from 'node:url';
 
 import {
   PROJECTION_KEY, COMMAND_NAME, emptyProjectionState, parseSwitchArg,
-  isGlobalSwitch, applyProjection, mirrorPath, writeMirror, readMirror
+  isGlobalSwitch, applyProjection, registerProjection, mirrorPath, writeMirror, readMirror
 } from '../lib/projection.js';
 import { mountHarness } from './harness.mjs';
 
 const ROOT = fileURLToPath(new URL('..', import.meta.url));
 
 /** 造一个 command/run 事件。 */
-function runEvent(args, seq = 1) {
-  return { type: 'command/run', seq, data: { name: COMMAND_NAME, args } };
+function runEvent(args, seq = 1, commandId) {
+  return { type: 'command/run', seq, data: { name: COMMAND_NAME, args, ...(commandId && { commandId }) } };
+}
+
+function doneEvent(commandId, kind = 'success', seq = 2) {
+  return { type: 'command/done', seq, data: { commandId, kind } };
+}
+
+function projectionFor(stateFile) {
+  let definition;
+  const ctx = {
+    inject: (_deps, callback) => callback(ctx), effect: callback => callback(),
+    sessionProjections: { register(value) { definition = value; } }
+  };
+  registerProjection(ctx, stateFile);
+  assert.equal(definition.key, PROJECTION_KEY);
+  return definition;
 }
 
 test('投影：开启命令把状态置为开', () => {
@@ -70,10 +85,104 @@ test('投影：status/gate/init 与无关命令都不改状态', () => {
   assert.equal(applyProjection(base, other), base, '别的命令不得改状态');
 });
 
-test('投影：只认 command/run，不认 command/done', () => {
+test('投影：孤立的 command/done 不能改变开关', () => {
   const base = emptyProjectionState();
   const done = { type: 'command/done', seq: 2, data: { name: COMMAND_NAME, kind: 'success' } };
   assert.equal(applyProjection(base, done), base, 'command/done 不带 args，不能据它改状态');
+});
+
+test('投影：仅匹配成功回执，跨检查点重放与完整日志一致', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'an-replay-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const projection = projectionFor(join(dir, 'state.json'));
+  assert.equal(projection.stateVersion, 2);
+  const initial = projection.init();
+  const run = runEvent('off', 1, 'local');
+  const waiting = projection.apply(initial, run);
+  assert.equal(waiting.enabled, null);
+  assert.equal(projection.wire.view(waiting), projection.wire.view(initial), '等待结果不发布新状态');
+  for (const other of [runEvent('status', 2, 'other'), runEvent('on --yes', 3, 'bad'), doneEvent('other')]) {
+    assert.equal(projection.apply(waiting, other), waiting);
+  }
+  const done = doneEvent('local', 'success', 4);
+  const restored = projection.stateSchema.parse(JSON.parse(JSON.stringify(waiting)));
+  const result = projection.apply(restored, done);
+  assert.deepEqual(result, [run, done].reduce(projection.apply, initial));
+  assert.deepEqual(projection.wire.view(result), { enabled: false, global: null, session: true });
+  assert.equal(projection.apply(result, done), result, '重复回执不能重复生效');
+});
+
+test('投影：真实写盘失败时，会话与全局开关均不提前生效', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'an-commit-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const parent = join(dir, 'not-a-directory');
+  writeFileSync(parent, '占用配置目录');
+  const stateFile = join(parent, 'state.json');
+  const { registered } = mountHarness({ stateFile });
+  const command = registered.commands.find(item => item.name === COMMAND_NAME);
+  const projection = projectionFor(stateFile);
+  const initial = projection.init();
+  const before = projection.wire.view(initial);
+  for (const rawInput of ['off', 'off --global']) {
+    const waiting = projection.apply(initial, runEvent(rawInput, 1, rawInput));
+    assert.equal(projection.wire.view(waiting), before);
+    const result = await command.handler({ rawInput, agent: { id: 'current' } });
+    assert.equal(result.kind, 'error');
+    const failed = projection.apply(waiting, doneEvent(rawInput, result.kind));
+    assert.deepEqual(failed, initial);
+    assert.equal(projection.wire.view(failed), before);
+  }
+});
+
+test('投影：交错命令按作用域独立结算，迟到和失败的回执不能覆盖较新的成功', () => {
+  const fold = (...events) => events.reduce(applyProjection, emptyProjectionState());
+  const older = runEvent('off', 1, 'older');
+  const newer = runEvent('on', 2, 'newer');
+  const global = runEvent('reset --global', 3, 'global');
+  const waiting = fold(older, newer, global, doneEvent('newer', 'success', 4));
+  assert.equal(waiting.enabled, true);
+  assert.equal(applyProjection(waiting, doneEvent('older', 'success', 5)), waiting);
+  const reset = applyProjection(waiting, doneEvent('global', 'success', 6));
+  assert.equal(reset.lastArg, 'reset --global');
+  assert.equal(reset.enabled, true);
+  assert.equal(fold(older, newer, doneEvent('newer', 'error', 3), doneEvent('older', 'success', 4)).enabled, false);
+});
+
+test('投影：交错的全局命令按当前镜像显示，回执先后不改变最终值', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'an-global-overlap-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const file = join(dir, 'state.json');
+  const run = mountSwitch(file);
+  const { init, apply, wire } = projectionFor(file);
+
+  // 由真实命令写盘，单独控制日志回执顺序，不依赖宿主调度。
+  const off = apply(init(), runEvent('off --global', 1, 'off'));
+  await run('off --global');
+  const waiting = apply(off, runEvent('on --global', 2, 'on'));
+  assert.deepEqual(wire.view(waiting), { enabled: false, global: false, session: false });
+  await run('on --global');
+  const global = JSON.parse(readFileSync(file, 'utf8')).global;
+  assert.equal(global, true);
+  assert.equal(readMirror(file), global);
+  const expected = { enabled: global, global, session: false };
+  assert.deepEqual(wire.view(waiting), expected, '同一日志位置重新查快照也能读到已落盘的全局值');
+
+  for (const [first, last] of [['off', 'on'], ['on', 'off']]) {
+    const partial = apply(waiting, doneEvent(first, 'success', 3));
+    assert.deepEqual(wire.view(partial), expected);
+    const final = apply(partial, doneEvent(last, 'success', 4));
+    assert.deepEqual(wire.view(final), expected);
+  }
+});
+
+test('投影：无回执的命令有上限，不挤掉最新一次', () => {
+  let state = emptyProjectionState();
+  for (let i = 0; i < 64; i++) state = applyProjection(state, runEvent('on', i, String(i)));
+  assert.equal(state.pending.length, 32);
+  assert.equal(applyProjection(state, doneEvent('0')), state);
+  const completed = applyProjection(state, doneEvent('63', 'success', 64));
+  assert.equal(completed.enabled, true);
+  assert.equal(completed.pending.length, 0);
 });
 
 test('投影：重复同一命令返回原引用（不触发无谓重算）', () => {
