@@ -15,13 +15,13 @@
  * 在这里另写一份判定会立刻产生第二份真相 —— 两份迟早漂移，
  * 而漂移的表现正是「一种入口拦住了、另一种没拦住」。
  *
- * 本脚本只做 CLI 外壳：解析笔记根 → 调 runAllGates → 把结果映射成退出码
+ * 本脚本只做 CLI 外壳：选定项目根 → 调 runAllGates → 把结果映射成退出码
  * 与可读诊断。**以进程退出码为准**：脚本缺失、超时、非零一律算失败。
  *
  * 用法：
- *   node tools/verify-notes.mjs
+ *   node tools/verify-notes.mjs [--root <项目根，相对调用目录>]
  * 环境变量：
- *   AGENT_NOTE_ROOT  覆盖笔记根（与 vendored 脚本同一变量，供故障注入用）。
+ *   AGENT_NOTE_ROOT  覆盖笔记根；相对路径从选定的项目根解析。
  */
 import { existsSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
@@ -191,23 +191,8 @@ function repoRoot() {
   return PACKAGE_ROOT;
 }
 
-/**
- * 解析笔记根。
- *
- * 与 `lib/notes.js` 的 `resolveNotesRoot` 同一优先级：显式 > `$AGENT_NOTE_ROOT`
- * > `<root>/.agents/notes`。
- *
- * @param {string} root 仓库根。
- * @returns {string} 笔记根绝对路径。
- */
-function notesRoot(root) {
-  const env = process.env.AGENT_NOTE_ROOT;
-  if (typeof env === 'string' && env.trim() !== '') return resolve(env.trim());
-  return resolve(root, '.agents', 'notes');
-}
-
-const root = repoRoot();
-const result = await runAllGates({ cwd: root, notesRoot: notesRoot(root) });
+// --root 只确定项目根；笔记根由门禁按同一规则解析，避免把调用目录当成项目根。
+const result = await runAllGates({ cwd: repoRoot() });
 
 for (const entry of result.results) {
   if (entry.passed) {

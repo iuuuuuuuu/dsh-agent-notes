@@ -100,10 +100,11 @@ function sandbox(options = {}) {
  * @param {string} dir 沙箱。
  * @param {string} entry 相对入口路径。
  * @param {Record<string,string>} [env] 额外环境变量。
+ * @param {string[]} [args] 命令行参数。
  * @returns {{ code: number, out: string }} 结果。
  */
-function run(dir, entry, env = {}) {
-  const r = spawnSync(NODE, [entry], {
+function run(dir, entry, env = {}, args = []) {
+  const r = spawnSync(NODE, [entry, ...args], {
     cwd: dir,
     encoding: 'utf8',
     windowsHide: true,
@@ -156,6 +157,25 @@ test('独立仓库：自带 .agents/skills/…/scripts 时必须真的验它自�
   assert.match(result.out, /笔记门禁通过/, `必须报告通过：\n${result.out}`);
   /* 而且验的是**目标仓库**的笔记，不是本插件的 —— 计数应为 1。 */
   assert.match(result.out, /共 1 篇笔记/, `必须是目标仓库的 1 篇，不是本插件的：\n${result.out}`);
+});
+
+test('独立仓库：相对 AGENT_NOTE_ROOT 从选定的项目根解析，--root 从调用目录解析', () => {
+  const project = sandbox({ withTools: true });
+  const caller = join(project, 'src');
+  const entry = join('..', 'tools', 'verify-notes.mjs');
+  const env = { DSH_AGENT_NOTES_LIB: join(ROOT, 'lib', 'notes.js'), AGENT_NOTE_ROOT: 'docs/decisions' };
+  for (const [base, text] of [[caller, VALID_NOTE], [project, VALID_NOTE.replace('## Decision', '')]]) {
+    const dir = join(base, env.AGENT_NOTE_ROOT, 'implemented', 'process');
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, '2026-01-01-custom.md'), text);
+  }
+  const local = run(caller, entry, env, ['--root', '.']);
+  assert.equal(local.code, 0, local.out);
+  for (const args of [[], ['--root', '..']]) {
+    const result = run(caller, entry, env, args);
+    assert.equal(result.code, 1, result.out);
+    assert.match(result.out, /2026-01-01-custom\.md.*## Decision/);
+  }
 });
 
 test('独立仓库：只拷脚本时给出可操作指引，不许抛未捕获异常', () => {

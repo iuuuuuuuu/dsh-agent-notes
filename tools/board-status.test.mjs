@@ -152,6 +152,29 @@ test('status: 配置覆盖的笔记根与 board 一致，不因默认目录空�
   assert.equal((await call('data?session=notes-session')).notes[0].customRoot, true);
 });
 
+test('status: 相对笔记根只展示当前工作树的自定义目录', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'an-relative-status-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const repo = join(dir, 'notes-project');
+  const notesRoot = 'docs/decisions';
+  let cwd = join(repo, 'src');
+  mkdirSync(cwd, { recursive: true });
+  mkdirSync(join(repo, '.git'));
+  writeNote(join(repo, '.agents', 'notes'));
+  const call = await listen(t, dir, { notesRoot }, { get: () => cwd });
+  const query = '?session=notes-session';
+  assert.equal((await call('status' + query)).available, false);
+  writeNote(join(repo, notesRoot));
+  assert.equal((await call('status' + query)).available, true);
+  assert.equal((await call('board' + query)).total, 1);
+  const { notes } = await call('data' + query);
+  assert.equal(notes[0].sourceRoot, join(repo, notesRoot));
+  assert.equal(notes[0].customRoot, true);
+  cwd = join(dir, 'plain-project');
+  assert.equal((await call('status' + query)).available, false);
+  assert.deepEqual((await call('data' + query)).notes, []);
+});
+
 test('status: 指向另一仓库标准同名目录的显式覆盖仍是自定义根', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'an-other-status-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));

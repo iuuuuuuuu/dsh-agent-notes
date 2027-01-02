@@ -8,11 +8,15 @@ Status: implemented
 
 从本仓 `lib/` 启动会话，状态数到 0 篇，门禁却在上一级校验了 128 篇。斜杠命令另读 `agent.cwd`，但宿主只保证 Agent 有 `id`，这让初始化有机会写到宿主进程的目录。即使读取会话头，切换工作树后它也仍指向原来的项目。
 
+相对笔记根也能绕过会话定位。把 `notesRoot` 或 `AGENT_NOTE_ROOT` 设为 `docs/decisions`，宿主目录和项目里各有一篇笔记，只有项目那篇缺少 `Decision`。按进程目录解析时，初始化写进宿主，格式门禁验了宿主的合规笔记，返回 0。
+
 ## Decision
 
-命令和工具每次按 `agent.id` 取得本会话。`resolveTargetCwd` 只返回本地绝对工作目录：有 `workingDirectory` 时先排除远程会话，再用 `get(session)` 跟随移动；旧宿主没有该能力时用会话头。没有起始目录又无法排除部署默认值时，状态说明原因，初始化、同步和门禁拒绝执行。显式绝对路径不依赖会话目录，相对路径只从已确认的会话目录解析。
+命令和工具每次按 `agent.id` 取得本会话。`resolveTargetCwd` 只返回本地绝对工作目录：有 `workingDirectory` 时先排除远程会话，再用 `get(session)` 跟随移动；旧宿主没有该能力时用会话头。没有起始目录又无法排除部署默认值时，状态说明原因，初始化、同步和门禁拒绝执行。显式 `cwd` 为绝对路径时不依赖会话目录，为相对路径时只从已确认的会话目录解析。
 
 单根服务从工作目录向上找最近的 `.git`（文件或目录），找不到时保留起点。状态、初始化、计数和校验使用这个根，项目副本同步也在所属仓库定位。沿用[门禁的显式覆盖顺序](2026-10-24-notes-root-resolved-thrice-and-signal-dropped.md)。这补充了[看板不猜仓库](2026-10-17-board-409-readable-notice.md)的会话来源约束，看板也把当前仓库根排在同仓其他工作树之前；只有不属于 Git 的容器目录才下探子仓库。
+
+`lib/notes.js` 在项目根确定后才解析笔记目录。非空的 `notesRoot` 优先于 `AGENT_NOTE_ROOT`，相对路径从项目根算，绝对路径保持原指向。指定覆盖时看板只读这一个根；未指定时仍用 `.agents/notes`。独立命令的 `--root` 相对调用目录解析，选定项目后也由 `runAllGates` 解析笔记根。
 
 ## Alternatives considered
 
@@ -23,4 +27,8 @@ Status: implemented
 
 同一会话切换工作树后不必重启，状态与校验指向同一棵树。代价是每次定位都要检查目录是否可访问；目录已经移除时需要先恢复或切换项目，不能用初始化命令重建原路径。
 
-`node --test tools/{target,plugin-tools,commands}.test.mjs` 覆盖工作树切换后的子目录、真实门禁计数、无目录拒绝写入和同步保留本地分叉。
+若希望切换项目后仍读取同一棵笔记树，宜给出绝对路径。旧目录里的笔记不会自动迁移。
+
+## Verification
+
+`node --test tools/{target,plugin-tools,commands,board-status,verify-notes-standalone}.test.mjs` 覆盖工作树切换、子目录和非 Git 目录初始化、状态与看板来源、无目录拒绝写入和同步保留本地分叉。宿主有合规笔记、项目笔记缺少 `Decision` 时，工具和独立命令的格式门禁都须返回 1；显式选中合规目录则返回 0。
