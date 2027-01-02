@@ -11,13 +11,15 @@
  * 每个断言都驱动真实路径（真写文件、真 spawn 子进程），不用桩替。
  */
 import { strict as assert } from 'node:assert';
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync, readFileSync, existsSync } from 'node:fs';
+import {
+  copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { test } from 'node:test';
 
 import { createStateStore, resolveDshHome, expandHome } from '../lib/state.js';
-import { runGate, runAllGates, stripNodeNoise, inspectTree, GATES } from '../lib/notes.js';
+import { runGate, runAllGates, stripNodeNoise, inspectTree, GATES, SCRIPTS_DIR } from '../lib/notes.js';
 import { createSkillProvider, parseFrontmatter, readSkill, SKILL_FILE } from '../lib/skill.js';
 import { buildPolicyText, POLICY_MARKERS } from '../lib/policy.js';
 
@@ -426,6 +428,156 @@ function maskingRepo(body) {
   ].join('\n'), 'utf8');
   return dir;
 }
+
+const TREE_SCRIPT = join(SCRIPTS_DIR, GATES.tree);
+const TREE_ANCHORS = ['const LINK_REGEX =', 'const fileTarget ='];
+const CUSTOM_TREE = 'console.log("custom tree"); process.exitCode = 7;\n';
+
+test('树门禁：按相对路径核对查询、百分号编码和成对括号，不能跳过缺失目标或改写原文', async t => {
+  const dir = tempDir('an-tree-links-');
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const notesRoot = join(dir, '.agents', 'notes');
+  const base = join(notesRoot, 'implemented', 'process');
+  mkdirSync(base, { recursive: true });
+  const source = join(base, '2026-01-01-source.md');
+  const plain = '2026-01-02-plain.md';
+  const spaced = '2026-01-03-方案 #1.md';
+  const angle = '2026-01-04-方案 (一).md';
+  const pair = '2026-01-05-方案(二).md';
+  const percent = '2026-01-06-%20.md'; // 解码两次会找错文件。
+  const targets = [plain, spaced, angle, pair, percent].map(name => join(base, name));
+  for (const file of targets) writeFileSync(file, validNote());
+  const links = [plain, `./${plain}?view=full#problem`, `${encodeURIComponent(spaced)}#decision`,
+    `<${angle}>`, `./${pair}?view=full#problem`, encodeURIComponent(percent)];
+  const snapshot = () => ({
+    paths: readdirSync(dir, { recursive: true }).sort(),
+    files: [TREE_SCRIPT, source, ...targets].map(file => [statSync(file).mtimeMs, readFileSync(file)])
+  });
+  const check = async paths => {
+    writeFileSync(source, validNote() + paths.map(path => `[目标](${path})`).join('\n'));
+    const before = snapshot();
+    const result = await runGate('tree', { cwd: dir, notesRoot });
+    assert.equal(result.script, TREE_SCRIPT);
+    assert.deepEqual(snapshot(), before, '执行期补丁只能作用于临时副本');
+    return result;
+  };
+  const ok = await check(links);
+  assert.equal(ok.exitCode, 0, ok.reason ?? ok.stderr);
+  assert.equal(ok.passed, true);
+  assert.match(ok.stdout, /ok: 6 note\(s\) tree and relative links verified/);
+
+  // 同样的写法指向不存在的文件时，必须逐条报出完整目标，不能只认左括号前的部分。
+  const missing = links.map(path => path.replace('2026-', '2025-'));
+  const failed = await check(missing);
+  assert.equal(failed.exitCode, 1, failed.reason ?? failed.stderr);
+  assert.equal(failed.passed, false);
+  assert.equal(failed.stderr.match(/target file does not exist/g)?.length, missing.length, failed.stderr);
+  for (const target of missing) {
+    const raw = target.replace(/^<|>$/g, '');
+    assert.ok(failed.stderr.includes(`"${raw}" target file does not exist`), failed.stderr);
+  }
+});
+
+test('树门禁：错误百分号编码不能借用同名字面文件通过，也不能伪装成目标缺失', async t => {
+  const target = '2026-01-02-bad%zz.md';
+  const dir = maskingRepo(`[错误编码](${target})`);
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  writeFileSync(join(dir, '.agents', 'notes', 'implemented', 'bug-fix', target), validNote());
+  const result = await runGate('tree', { cwd: dir, notesRoot: join(dir, '.agents', 'notes') });
+  assert.equal(result.exitCode, 1, result.reason ?? result.stdout + result.stderr);
+  assert.equal(result.passed, false);
+  assert.ok(result.stderr.includes(target), result.stderr);
+  assert.match(result.stderr, /invalid URL encoding/);
+  assert.doesNotMatch(result.stderr, /target file does not exist|node:internal/);
+});
+
+test('树门禁：真实上游脚本的 LF 与 CRLF 补丁均幂等，任一锚点漂移或重复都不能部分应用', async () => {
+  const { patchVendoredScript } = await import('../lib/vendored-patch.js');
+  const patch = source => patchVendoredScript(GATES.tree, source);
+  const raw = readFileSync(TREE_SCRIPT, 'utf8').replaceAll('\r\n', '\n');
+  const fixed = patch(raw);
+  assert.notEqual(fixed.code, raw, fixed.reason ?? '真实树脚本应有补丁');
+  for (const eol of ['\n', '\r\n']) {
+    const result = patch(raw.replaceAll('\n', eol));
+    assert.equal(result.reason, undefined);
+    assert.ok(result.applied.length > 0);
+    assert.deepEqual(result.missed, []);
+    assert.equal(result.code, fixed.code.replaceAll('\n', eol));
+    const replay = patch(result.code);
+    assert.equal(replay.reason, undefined);
+    assert.deepEqual(replay.missed, []);
+    assert.deepEqual(replay.applied, []);
+    assert.equal(replay.code, result.code);
+  }
+  const malformed = [CUSTOM_TREE]; // 未识别的发布模板不可安装；独立自定义脚本的执行另测。
+  for (const anchor of TREE_ANCHORS) {
+    const line = raw.split('\n').find(text => text.includes(anchor));
+    assert.ok(line, `上游锚点已变化：${anchor}`);
+    const drift = line.replace(' =', '  =');
+    for (const replacement of [drift, `${line}\n${line}`, `/*\n${line}\n*/\n${drift}`]) {
+      malformed.push(raw.replace(line, () => replacement));
+    }
+  }
+  for (const source of malformed) {
+    const partial = patch(source);
+    assert.ok(partial.missed.length > 0);
+    assert.match(partial.reason, /补丁未命中.*升级插件/);
+    assert.deepEqual(partial.applied, []);
+    assert.equal(partial.code, source);
+  }
+});
+
+test('树门禁：模板漂移时不启动子进程，独立的自定义脚本仍按自身退出码执行', async t => {
+  const dir = maskingRepo('树门禁探针');
+  const scripts = join(dir, 'scripts');
+  const previous = process.env.AGENT_NOTE_SCRIPTS_DIR;
+  t.after(() => {
+    if (previous === undefined) delete process.env.AGENT_NOTE_SCRIPTS_DIR;
+    else process.env.AGENT_NOTE_SCRIPTS_DIR = previous;
+    rmSync(dir, { recursive: true, force: true });
+  });
+  mkdirSync(scripts);
+  copyFileSync(join(SCRIPTS_DIR, 'agent-note-tree.ts'), join(scripts, 'agent-note-tree.ts'));
+  const script = join(scripts, GATES.tree);
+  process.env.AGENT_NOTE_SCRIPTS_DIR = scripts;
+  const run = () => runGate('tree', { cwd: dir, notesRoot: join(dir, '.agents', 'notes') });
+  writeFileSync(script, CUSTOM_TREE);
+  const custom = await run();
+  assert.equal(custom.script, script);
+  assert.equal(custom.exitCode, 7, custom.reason ?? custom.stderr);
+  assert.equal(custom.passed, false);
+  assert.equal(custom.stdout.trim(), 'custom tree');
+
+  // 独立检查的用法注释会提到脚本自己的名字；常用变量名也不能证明它来自上游。
+  writeFileSync(script, `// 用法：node ${GATES.tree}\n${CUSTOM_TREE}`);
+  const named = await run();
+  assert.equal(named.exitCode, 7, named.reason ?? named.stderr);
+  assert.equal(named.stdout.trim(), 'custom tree');
+  writeFileSync(script, [
+    'import { existsSync } from "node:fs";',
+    'const agentNoteRoot = process.env.AGENT_NOTE_ROOT;',
+    'console.log(agentNoteRoot);',
+    'if (!existsSync(agentNoteRoot)) process.exitCode = 7;'
+  ].join('\n'));
+  const own = await run();
+  assert.equal(own.exitCode, 0, own.reason ?? own.stderr);
+  assert.equal(own.stdout.trim(), join(dir, '.agents', 'notes'));
+
+  const raw = readFileSync(TREE_SCRIPT, 'utf8');
+  for (const anchor of TREE_ANCHORS) {
+    const drift = raw.replace(anchor, anchor.replace(' =', '  ='));
+    assert.notEqual(drift, raw);
+    const source = `console.log("started");\n${drift}`;
+    writeFileSync(script, source);
+    const failed = await run();
+    assert.equal(failed.script, script);
+    assert.equal(failed.stdout, '', '补丁失配时不得执行原脚本');
+    assert.equal(failed.exitCode, null);
+    assert.equal(failed.passed, false);
+    assert.match(failed.reason, /补丁未命中.*升级插件/);
+    assert.equal(readFileSync(script, 'utf8'), source);
+  }
+});
 
 test('格式门禁：行内代码里的 `<!--` 不得被当成 HTML 注释（真实子进程）', async () => {
   /* 实测来源（sourin-flutter-spike，2026-10-22）：一篇**必须**写出 `<!--` 才能

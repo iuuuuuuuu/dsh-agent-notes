@@ -215,15 +215,14 @@ test('self-update: 部分文件拉不到或字节与快照不符时整批放弃'
   assert.equal(box.updates, 0);
 });
 
-async function assertRejectsIncompatibleRelease(t, drift) {
+async function assertRejectsIncompatibleRelease(t, drift, script = 'scripts/verify-agent-note-format.ts') {
   const box = sandbox(t);
-  const format = 'scripts/verify-agent-note-format.ts';
-  const raw = box.remote.get(format);
+  const raw = box.remote.get(script);
   const shifted = drift(raw);
   assert.notEqual(shifted, raw);
   const publish = text => {
-    box.remote.set(format, text);
-    box.manifest.files[format] = `sha256:${createHash('sha256').update(text).digest('hex')}`;
+    box.remote.set(script, text);
+    box.manifest.files[script] = `sha256:${createHash('sha256').update(text).digest('hex')}`;
   };
   box.write(MARKER, '0.0.1');
   box.write(REL, '要保留的旧文件');
@@ -240,7 +239,7 @@ async function assertRejectsIncompatibleRelease(t, drift) {
   assert.equal(box.updates, 0);
 
   // 旧更新器已装入不兼容的脚本时，摘要全相同也不能报 current；新发布仍可修复。
-  box.write(format, shifted);
+  box.write(script, shifted);
   box.write(REL, box.remote.get(REL));
   const command = mountOfflineCommand(box);
   const check = await command('check-update');
@@ -251,7 +250,7 @@ async function assertRejectsIncompatibleRelease(t, drift) {
   const compatible = `${raw}\n// release\n`;
   publish(compatible);
   assert.deepEqual(await box.run(), { status: 'updated', files: 1, version: VERSION });
-  assert.equal(readFileSync(join(box.target, format), 'utf8'), compatible);
+  assert.equal(readFileSync(join(box.target, script), 'utf8'), compatible);
   assert.equal(readFileSync(join(box.target, MARKER), 'utf8').trim(), VERSION);
   assert.equal(box.updates, 1);
 }
@@ -268,6 +267,11 @@ test('self-update: 旧状态机仅在块注释里命中时，不写副本和标�
   const mask = /^    if \(inFence\) continue;[\s\S]*?^    const closeIdx = .*;$/m;
   return assertRejectsIncompatibleRelease(t, raw => raw.replace(mask,
     block => `/*\n${block}\n*/\n${block.replace('const openIdx =', 'const openIdx  =')}`));
+});
+
+test('self-update: 树门禁的目标解析锚点漂移时整批拒收，恢复后只写发布原文', t => {
+  return assertRejectsIncompatibleRelease(t, raw => raw.replace('const fileTarget =', 'const fileTarget  ='),
+    'scripts/verify-agent-note-tree.ts');
 });
 
 test('self-update: 标记提交发生真实 rename 错误时还原旧文件、移除新增文件并允许重试', async t => {
