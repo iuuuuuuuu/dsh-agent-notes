@@ -3,23 +3,24 @@
  *
  * 与 integration.test.mjs 的区别：那边用自建的服务实现验证契约；这边用
  * DSH 自带的真实服务类（SkillRegistry / ToolsService / CommandRuntime / SystemPrompt），
- * 走它们真实的注册与查询路径，因此能证明「宿主会认这些注册」。
+ * 先经原生工具管线，再经只读 run_code 运行时验证两种实际入口。
  *
  * 用法：node tools/live-evidence.mjs
  */
 import { createRequire } from 'node:module';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { apply as applyPlugin } from '../lib/index.js';
+import { verifyPtc } from './live-ptc.mjs';
 
 /**
  * 定位 DSH 自身的安装位置。
  *
  * 不硬编码本机路径（那会让别人跑不起来，也会把机器信息带进公开仓库）。
  * 顺序：$DSH_DIST（显式指向 dsh 的 lib/bin.js）→ $DSH_HOME 推断 →
- * 从常见位置探测。探测不到时**明确跳过**并说明，不伪造证据。
+ * 从常见位置探测。探测不到时明确失败，不伪造证据。
  *
  * @returns {string | undefined} dsh 的 bin.js 绝对路径。
  */
@@ -112,7 +113,7 @@ function check(condition, label) {
 }
 
 if (DSH_DIST === undefined) {
-  // 找不到 DSH 就明确跳过，并给非零退出码——静默「通过」等于假绿。
+  // 找不到 DSH 必须明确失败——静默「通过」等于假绿。
   console.error('找不到 DSH 安装位置，无法验证真实服务类。');
   console.error('请设 DSH_DIST 指向 dsh 的 lib/bin.js，或设 DSH_HOME 指向 Harness home 后重试。');
   process.exit(2);
@@ -148,8 +149,12 @@ const commands = new commandsMod.CommandRuntime(ctx);
 const agent = { id: 'sample' };
 const scope = createScope(ctx, agent);
 agent.ctx = scope.ctx;
-const stateDir = mkdtempSync(join(tmpdir(), 'agent-notes-live-'));
+// 该 CLI 只用临时项目，不能沿用进程外传入的用户笔记根。
+delete process.env.AGENT_NOTE_ROOT;
+const root = mkdtempSync(join(realpathSync(tmpdir()), 'agent-notes-live-'));
+const stateDir = join(root, 'project');
 try {
+  mkdirSync(stateDir);
   const session = { id: agent.id, header: { cwd: stateDir } };
   ctx.provide('agents');
   ctx.set('agents', { list: () => [agent] });
@@ -203,7 +208,12 @@ try {
   check(init.kind === 'success', '只初始化临时目录');
   const feature = join(stateDir, '.agents', 'notes', 'implemented', 'feature');
   mkdirSync(feature, { recursive: true });
-  writeFileSync(join(feature, '2026-01-01-runtime.md'), '# Agent Note: 验收样本\n\nStatus: implemented\n\n## Decision\n使用 `example.ts`。\n');
+  writeFileSync(join(feature, '2026-01-01-runtime.md'), [
+    '# Agent Note: 验收样本', '', 'Status: implemented', '',
+    '## Problem', '哪个文件负责示例？', '', '## Decision', '使用 `example.ts`。', '',
+    '## Alternatives considered', '内联示例更短，但无法验证真实路径关联。', '',
+    '## Consequences', '路径可追溯；改名需同步引用。', ''
+  ].join('\n'));
   writeFileSync(join(stateDir, 'example.ts'), 'export {};');
   ctx.emit('worktree/session-changed', session);
   await inspectPrompt('已接入', 7, 'full');
@@ -236,9 +246,12 @@ try {
   await invoke('off');
   await inspectPrompt('关闭后', 2, 'off');
   check(!tools.getRegistration('agent_notes_read', agent), '关闭时移除会话查询工具');
+
+  console.log('[程序调用] 真实运行时、文件工具、工作目录、会话投影和生命周期');
+  await verifyPtc(loadFromDsh, root, stateDir);
 } finally {
   try { await scope.dispose(); }
-  finally { rmSync(stateDir, { recursive: true, force: true }); }
+  finally { rmSync(root, { recursive: true, force: true }); }
 }
 
 console.log('');

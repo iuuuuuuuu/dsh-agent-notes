@@ -52,10 +52,6 @@ jobs:
           # 而被测代码（npm test 会跑仓库里的脚本）若能拿到可写的凭据，
           # 一次「测试」就可能变成一次 push。凭据留在 runner 自己的
           # 环境里，不落进 .git/config。
-          #
-          # ⚠️ 只在**只读**的 workflow 里这么设。upstream-sync.yml 那个
-          # job 需要 push main 和 push tag，它必须保留凭据 —— 那里
-          # persist-credentials: false 会让发布静默失败。
           persist-credentials: false
 
       - uses: actions/setup-node@v4
@@ -267,6 +263,45 @@ jobs:
 
       - name: 故障注入
         run: npm run gate:fault-injection
+
+  # 主校验仍不要求安装 DSH。隔离的宿主回归用自带 sandbox-exec 的系统，
+  # 只从同一个 DSH 版本装所需服务，不能把运行时依赖写进插件或混用两个通道。
+  host-evidence:
+    runs-on: macos-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        channel: [latest, alpha]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          check-latest: true
+      - name: 只安装插件生产依赖
+        run: npm ci --omit=dev --ignore-scripts
+      - name: 真实原生与程序调用验收
+        shell: bash
+        env:
+          CHANNEL: ${{ matrix.channel }}
+        run: |
+          version=$(npm view "@deepseek-ai/dsh@$CHANNEL" version)
+          cordis=$(npm view "@deepseek-ai/dsh@$version" dependencies.@deepseek-ai/cordis)
+          test -n "$version" && test -n "$cordis" || exit 1
+          echo "DSH $CHANNEL: $version / Cordis $cordis"
+          DSH_DIST=$(mktemp -d "$RUNNER_TEMP/dsh-host.XXXXXXXX")
+          export DSH_DIST
+          packages=("@deepseek-ai/cordis@$cordis")
+          for part in skill commands tools scope system-prompt tool-registry-ptc ptc-runtime-node \
+                      session session-data session-projection fs-local subprocess-local sandbox-local \
+                      sandbox-policy working-directory tool-fs; do
+            packages+=("@deepseek-ai/dsh-$part@$version")
+          done
+          npm install --prefix "$DSH_DIST" --no-save --no-package-lock --ignore-scripts --no-audit --no-fund "${packages[@]}"
+          npm run evidence
 
   upstream-drift:
     runs-on: ubuntu-latest
