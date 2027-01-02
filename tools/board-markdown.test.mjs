@@ -127,6 +127,59 @@ test('board-markdown: 非表格文本的渲染结果与上游逐字相同', () =
   assert.match(patched, /md-deep-link/, '上游的深链接类必须保留（说明走的是上游规则）');
 });
 
+test('board-markdown: 只在正文相对链接中保护文件名的成对括号，不改代码或普通文本', () => {
+  const bare = makeSandbox({ patched: false }).window.parseMarkdown;
+  const render = makeSandbox().window.parseMarkdown;
+  const file = '2026-12-29-方案(二).md';
+  for (const name of [file, encodeURIComponent(file)]) {
+    const href = `./${name}?view=full#problem`;
+    const link = `[第二方案](${href})`;
+    const encoded = link.replace(name, name.replace('(', '%28').replace(')', '%29'));
+    const examples = [
+      href, '`' + link + '`', '```md', link, '```', '~~~md', link, '~~~',
+      '    ' + link, '!' + link, '\\' + link, `[外部](https://example.org/${name})`
+    ].join('\n\n');
+    assert.equal(render(examples), bare(examples));
+    assert.equal(render(`${examples}\n\n${link}。`), bare(`${examples}\n\n${encoded}。`));
+    const table = `| 关联 |\n|---|\n| ${link} |`;
+    assert.equal(render(table), render(table.replace(link, encoded)));
+  }
+});
+
+test('board-markdown: 列表续行从内容列算缩进，离开未闭合围栏的容器后仍能跳转', () => {
+  const bare = makeSandbox({ patched: false }).window.parseMarkdown;
+  const render = makeSandbox().window.parseMarkdown;
+  const file = '2026-12-29-方案(二).md';
+  for (const name of [file, encodeURIComponent(file)]) {
+    const link = `[第二方案](./${name}?view=full#problem)`;
+    const encoded = link.replace(name, name.replace('(', '%28').replace(')', '%29'));
+    for (const prefix of [
+      '- 第一层\n  - 第二层：\n    ', '10. 参考：\n    ', '10. 参考：\n\n    ',
+      '10. ~~~md\r\n    ~~~~\r\n    ',
+      '> 10. 参考：\n>     ', '- 第一层\n  - 引文：\n\n    > ',
+      '- > ~~~md\n  > 示例\n  ', '- > ~~~md\n  > 示例\n- ', '> ~~~md\n> 示例\n\n'
+    ]) {
+      assert.equal(render(prefix + link), bare(prefix + encoded), prefix);
+    }
+  }
+});
+
+test('board-markdown: 容器内的围栏和额外缩进是示例，逐字保留上游渲染', () => {
+  const bare = makeSandbox({ patched: false }).window.parseMarkdown;
+  const render = makeSandbox().window.parseMarkdown;
+  const link = '[第二方案](./2026-12-29-方案(二).md?view=full#problem)';
+  for (const sample of [
+    `> ~~~md\n> ${link}\n> ~~~`, `- ~~~md\n  ${link}\n  ~~~`,
+    `> ~~~~md\r\n> ~~~\r\n> ${link}\r\n> ~~~~`,
+    `    | 说明 |\n    |---|\n    | ${link} |`, `- ~~~md\n  | 说明 |\n  |---|\n  | ${link} |\n  ~~~`,
+    '- > ```md\n  > ' + link + '\n  > ```', `> 1. > ~~~md\n>    > ${link}\n>    > ~~~`,
+    `- > ~~~md\n  > > ~~~\n  > ${link}\n  > ~~~`, `- 第一层\n  - 第二层：\n\n        ${link}`,
+    `10. 示例：\n\n        ${link}`, `>     ${link}`, `-     ${link}`, `  \t${link}`
+  ]) {
+    assert.equal(render(sample), bare(sample), sample);
+  }
+});
+
 test('board-markdown: 表格与正文混排时，正文段落仍走上游', () => {
   const md = ['前面一段。', '', TABLE, '', '后面一段。'].join('\n');
   const html = makeSandbox().window.parseMarkdown(md);

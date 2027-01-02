@@ -22,12 +22,12 @@
  * 另一份红」变成维护者的日常困惑。
  */
 import { strict as assert } from 'node:assert';
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 
-import { mountHarness } from './harness.mjs';
+import { emit, mountHarness } from './harness.mjs';
 
 /** 造一个临时目录，测试结束删掉。 */
 function tempDir() {
@@ -113,6 +113,23 @@ test('config: registerCommands=false 时不注册命令，但工具仍在', () =
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+for (const mode of ['always', 'auto']) {
+  test(`config: ${mode} 启用版本提示但关闭命令时，不再引导运行 sync-skill`, t => {
+    const dir = tempDir();
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    const stateFile = join(dir, 'state.json');
+    writeFileSync(stateFile, JSON.stringify({ version: 1, pluginVersion: '0.0.1', sessions: {} }));
+    const sessions = new Map([['version', { header: { cwd: dir } }]]);
+    const { registered } = mountHarness({ stateFile, sessions, config: { mode, registerCommands: false } });
+    emit(registered, 'agent/created', { agent: { id: 'version' } });
+    const text = registered.sections[0].text;
+    assert.equal(text.includes('Note-Ref'), mode === 'always', '覆盖完整规范与首次引导');
+    assert.match(text, /插件版本已更新/);
+    assert.match(text, /CHANGELOG[.]md/);
+    assert.doesNotMatch(text, /sync-skill/);
+  });
+}
 
 test('config: injectPolicy=false 时开关打开也不挂规范段', () => {
   /* 这是「只想要门禁工具、不要系统提示词注入」的用法。

@@ -98,7 +98,11 @@ function mount(options = {}) {
 function seedRepo(dir, withNotes = true) {
   mkdirSync(join(dir, '.git'), { recursive: true });
   if (!withNotes) return;
-  const noteDir = join(dir, '.agents', 'notes', 'implemented', 'feature');
+  writeNote(join(dir, '.agents', 'notes'));
+}
+
+function writeNote(root, decisionHeading = '## Decision') {
+  const noteDir = join(root, 'implemented', 'feature');
   mkdirSync(noteDir, { recursive: true });
   writeFileSync(join(noteDir, '2026-01-01-a.md'), [
     '# Agent Note: a',
@@ -109,7 +113,7 @@ function seedRepo(dir, withNotes = true) {
     '',
     'x',
     '',
-    '## Decision',
+    decisionHeading,
     '',
     'y',
     '',
@@ -275,6 +279,49 @@ test('tools: 切换工作树后子目录的状态、计数、校验结果同根�
   assert.equal(other.noteCount, 0);
   cwd = box.dir;
   assert.equal((await box.tools.agent_notes_status.execute({}, exec())).notesExist, false);
+});
+
+test('tools: 相对 AGENT_NOTE_ROOT 不借用宿主的合规笔记，显式 cwd 相对会话目录', async t => {
+  const original = process.cwd();
+  const previous = process.env.AGENT_NOTE_ROOT;
+  const relative = 'docs/decisions';
+  let cwd;
+  const box = mount({ notesRoot: '  ', sessionCwd: () => cwd });
+  t.after(() => {
+    process.chdir(original);
+    if (previous === undefined) delete process.env.AGENT_NOTE_ROOT;
+    else process.env.AGENT_NOTE_ROOT = previous;
+    box.cleanup();
+  });
+  process.env.AGENT_NOTE_ROOT = `  ${relative}  `;
+  const host = join(box.dir, 'host');
+  const repo = join(box.dir, 'project');
+  cwd = join(repo, 'src');
+  seedRepo(repo, false);
+  mkdirSync(cwd);
+  writeNote(join(host, relative));
+  writeNote(join(repo, relative), '');
+  process.chdir(host);
+
+  const fixed = join(box.dir, 'shared');
+  const configured = createNotesService({}, fixed);
+  assert.equal(configured.root(cwd), fixed, '显式绝对配置优先于环境变量');
+  assert.deepEqual(configured.roots(cwd), [fixed]);
+
+  const control = await box.tools.agent_notes_gate.execute({ cwd: '../../host', gate: 'format' }, exec());
+  assert.equal(control.notesRoot, join(host, relative));
+  assert.equal(control.passed, true);
+  assert.equal(control.results[0].exitCode, 0);
+  const status = await box.tools.agent_notes_status.execute({}, exec());
+  const gate = await box.tools.agent_notes_gate.execute({ gate: 'format' }, exec());
+  assert.equal(gate.passed, false);
+  assert.equal(gate.results[0].exitCode, 1);
+  assert.match(gate.results[0].stderr, /## Decision/);
+  assert.equal(gate.noteCount, 1);
+  assert.equal(gate.repoRoot, repo);
+  assert.equal(gate.notesRoot, join(repo, relative));
+  assert.equal(status.notesRoot, gate.notesRoot);
+  assert.deepEqual(status.counts, { implemented: 1 });
 });
 
 test('tools: status 在没有会话 cwd 时如实说「不知道」，不指向 process.cwd()', async () => {

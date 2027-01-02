@@ -22,9 +22,10 @@
  */
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { existsSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { applyPlan, currentFile } from '../lib/file-batch.js';
 
 const PACKAGE_ROOT = fileURLToPath(new URL('..', import.meta.url));
 
@@ -188,8 +189,9 @@ async function compareWithBranch(branch = 'main') {
   const changed = [];
   const missing = [];
   let checked = 0;
+  const fetchUpstream = createUpstreamReader(branch);
   for (const rel of rels) {
-    const remote = await fetchUpstream(branch, rel);
+    const remote = await fetchUpstream(rel);
     if (remote === undefined) {
       missing.push(rel);
       continue;
@@ -228,6 +230,7 @@ async function compareWithBranch(branch = 'main') {
    | 401/403/429 | `http-status` → 环境 | 否（立刻重试只会加深限流） | 2 |
    | 其余 4xx（400/405/451…） | `http-status` → 环境 | 否 | 2 |
    | 传输层（`UND_ERR_*` / `ECONNRESET` / `terminated` / `socket hang up`…） | `transport` → 环境 | 是（3 次） | 2 |
+   | 本地超时（`TimeoutError`） | 环境 | 不重试同一端点；仅固定提交首个目录或正文请求超时可直读另一源一次 | 2 |
    | 上游目录结构变了（找不到目录 / `assets` 为空 / 只枚举到 <10 个文件） | `upstream-layout` → 契约 | 否 | 1 |
    | 同步路径没能比对完全部枚举文件；本地与清单的比对条目为空或少于记录数 | `incomplete-check` → 无法进行 | 否 | 2，**且零写入** |
    | 认不出来的错误 | 契约（默认拒绝方向，与改动前一致） | 否 | 1 |
@@ -382,6 +385,7 @@ export function exitCodeFor(error) {
  * 上限才被杀掉。CI 上（`upstream-sync.yml` 定时跑 `--auto`）这会把 job 一直挂到平台超时。
  * 而门禁挂住比门禁红更糟：没有任何结论，也没有人看得见。 */
 const FETCH_TIMEOUT_MS = 20_000;
+const PINNED_REF = /^[0-9a-f]{40}$/i;
 
 /**
  * 带超时的 `fetch`。超时抛出的错误归入「传输层」——**但不重试**：
@@ -424,8 +428,9 @@ export async function fetchWithTimeout(url, timeoutMs = FETCH_TIMEOUT_MS) {
  *
  * @template T
  * @param {(attempt: number) => Promise<T>} operation 要执行的操作。
- * @param {{attempts?: number, backoffMs?: number, sleep?: (ms: number) => Promise<void>}} [options]
+ * @param {{attempts?: number, backoffMs?: number, sleep?: (ms: number) => Promise<void>, onFirstTimeout?: () => Promise<T>}} [options]
  *   attempts=总尝试次数（含首次）；backoffMs=退避基数；sleep=可注入的等待。
+ *   onFirstTimeout 只用于能读取同一不可变对象的独立端点。
  * @returns {Promise<T>} 操作结果。
  * @throws {Error} 重试用尽后抛出最后一次的错误（保持原始形状，分类函数照旧能判）。
  */
@@ -439,6 +444,10 @@ export async function retryTransport(operation, options = {}) {
       return await operation(attempt);
     } catch (error) {
       lastError = error;
+      // 同一 URL 超时不重试。备用端点也失败时直接沿用它的分类，不再回到超时的端点。
+      if (attempt === 1 && attempts > 1 && error?.name === 'TimeoutError' && options.onFirstTimeout) {
+        return options.onFirstTimeout();
+      }
       if (!classifyFailure(error).retryable || attempt === attempts) throw error;
       await sleep(backoffMs * attempt);
     }
@@ -447,72 +456,86 @@ export async function retryTransport(operation, options = {}) {
 }
 
 /**
- * 通过 jsDelivr CDN 读上游文件。
- *
- * 直连 raw.githubusercontent / github 在本机实测被重置（ECONNRESET），
- * jsDelivr 可稳定访问；它按 commit 或分支提供同一份仓库内容。
+ * 固定提交优先读 GitHub 原文；原有重试预算内换到同一提交的 CDN。
+ * 分支会移动，两份缓存可能指向不同提交，因此仍单用原来的 CDN。
  *
  * 传输层失败与 5xx / 408 走 {@link retryTransport}；404 是有效结果，直接返回
  * undefined，不进重试。
  *
  * @param {string} ref 分支或 commit。
- * @param {string} repoPath 仓库内相对路径。
- * @returns {Promise<string | undefined>} 文件文本，404 时 undefined。
+ * @returns {(repoPath: string) => Promise<string | undefined>} 读取仓库相对路径，404 时返回 undefined。
  */
-async function fetchUpstream(ref, repoPath) {
-  const url = `https://fastly.jsdelivr.net/gh/czm15053/write-notes-like-deepseek@${ref}/${UPSTREAM.pathPrefix}/${repoPath}`;
-  return await retryTransport(async () => {
-    const response = await fetchWithTimeout(url);
-    if (response.status === 404) return undefined;
-    if (!response.ok) throw httpStatusError(response.status, 'file', `拉取失败 ${response.status}: ${url}`);
-    return await response.text();
-  });
-}
-
-/**
- * 读取 jsDelivr 的目录清单，避免维护一份手工文件列表。
- *
- * @param {string} ref 分支或 commit。
- * @param {string} dir 仓库内目录（相对 pathPrefix，'' 表示根）。
- * @returns {Promise<string[]>} 该目录下的文件名；目录不存在时抛出（不静默返回空）。
- */
-async function listUpstreamDir(ref, dir) {
-  const url = `https://data.jsdelivr.com/v1/packages/gh/czm15053/write-notes-like-deepseek@${ref}`;
-  /* 清单请求同样会偶发被掐断（实测失败就出现在「待核对」之前的那一步），
-     所以也走同一套判据：传输层与 5xx/408 重试，其余 HTTP 失败直接抛。
-     这里的 404 语义与文件端点**不同** —— 它说明 ref 不存在或路径不在那棵树上，
-     是**真差异**，所以带 `endpoint: 'manifest'` 让分类函数判成 exit 1。 */
-  const payload = await retryTransport(async () => {
-    const response = await fetchWithTimeout(url);
-    if (!response.ok) throw httpStatusError(response.status, 'manifest', `清单拉取失败 ${response.status}: ${url}`);
-    return await response.json();
-  });
-
-  /** 在 jsDelivr 的树里按路径找节点；根节点自身 type 为 'gh'，只有子层才是 directory。 */
-  const find = (node, segments) => {
-    if (segments.length === 0) return node;
-    const [head, ...rest] = segments;
-    const next = (node.files ?? []).find((entry) => entry.name === head);
-    return next === undefined ? undefined : find(next, rest);
+function createUpstreamReader(ref) {
+  const pinned = PINNED_REF.test(ref);
+  const cdn = `https://${pinned ? 'gcore' : 'fastly'}.jsdelivr.net/gh/${UPSTREAM.slug}@${ref}`;
+  let primary = pinned ? `https://raw.githubusercontent.com/${UPSTREAM.slug}/${ref}` : cdn;
+  let alternate = cdn;
+  return (repoPath) => {
+    const path = `${UPSTREAM.pathPrefix}/${repoPath.split('/').map(encodeURIComponent).join('/')}`;
+    const read = async (base) => {
+      const url = `${base}/${path}`;
+      // 首端挂起时，两个端点合计仍只占原来一个请求的超时预算。
+      const response = await fetchWithTimeout(url, pinned ? FETCH_TIMEOUT_MS / 2 : FETCH_TIMEOUT_MS);
+      if (response.status === 404) return undefined;
+      if (!response.ok) throw httpStatusError(response.status, 'file', `拉取失败 ${response.status}: ${url}`);
+      return response.text();
+    };
+    if (!pinned) return retryTransport(() => read(cdn));
+    return retryTransport(attempt => read(attempt % 2 ? primary : alternate), {
+      async onFirstTimeout() {
+        const text = await read(alternate);
+        // 后续文件先用已确认可读的端点，避免对同一无响应来源逐文件等超时。
+        if (text !== undefined) [primary, alternate] = [alternate, primary];
+        return text;
+      }
+    });
   };
+}
 
-  const base = UPSTREAM.pathPrefix.split('/').filter(Boolean);
-  const segments = dir === '' ? base : [...base, ...dir.split('/').filter(Boolean)];
-  const target = find(payload, segments);
-  if (target === undefined) {
-    // 静默返回空会让「上游路径改了」伪装成「无需合并」，那是假绿；必须响。
-    throw upstreamLayoutError(
-      `上游清单中找不到目录 "${UPSTREAM.pathPrefix}${dir === '' ? '' : `/${dir}`}"（ref=${ref}）。`
-      + '上游目录结构可能已变更，请人工核对后再同步。'
-    );
-  }
-  return (target.files ?? []).filter((entry) => entry.type === 'file').map((entry) => entry.name);
+/** 目录端点的 404 表示该 ref 或路径不存在；不能同正文 404 一样忽略。 */
+async function readDirectoryListing(url, timeout) {
+  const response = await fetchWithTimeout(url, timeout);
+  if (!response.ok) throw httpStatusError(response.status, 'manifest', `清单拉取失败 ${response.status}: ${url}`);
+  return response.json();
 }
 
 /**
- * 计算文本的 SHA-256。
+ * 受管目录共用一份成功响应。只有固定提交在传输失败、408 或 5xx 时才改从 GitHub 读完整树，
+ * 首端超时则只用剩余预算尝试一次。正常同步不占用 GitHub API 的匿名配额。
+ * @returns {Promise<(path: string) => string[] | undefined>} 只列该目录的直接文件，未找到目录返回 undefined。
+ */
+async function fetchDirectoryReader(ref) {
+  const pinned = PINNED_REF.test(ref);
+  const url = `https://data.jsdelivr.com/v1/packages/gh/${UPSTREAM.slug}@${ref}`;
+  const timeout = pinned ? FETCH_TIMEOUT_MS * 3 / 4 : FETCH_TIMEOUT_MS;
+  const readTree = async () => {
+    const treeUrl = `https://api.github.com/repos/${UPSTREAM.slug}/git/trees/${ref}?recursive=1`;
+    const listing = await readDirectoryListing(treeUrl, FETCH_TIMEOUT_MS - timeout);
+    if (listing?.truncated !== false || !Array.isArray(listing.tree)) {
+      throw incompleteCheckError(`上游目录树已截断或不完整（ref=${ref}），不进行部分比对。`);
+    }
+    return (path) => {
+      if (!listing.tree.some(e => e.type === 'tree' && e.path === path)) return undefined;
+      const prefix = path + '/';
+      return listing.tree
+        .filter(e => e.type === 'blob' && e.path.startsWith(prefix) && !e.path.includes('/', prefix.length))
+        .map(e => e.path.slice(prefix.length));
+    };
+  };
+  return retryTransport(async attempt => {
+    if (pinned && attempt === 2) return readTree();
+    const root = await readDirectoryListing(url, timeout);
+    return (path) => {
+      const dir = path.split('/').reduce((node, name) => node?.files?.find(e => e.name === name), root);
+      return dir?.files?.filter(e => e.type === 'file').map(e => e.name);
+    };
+  }, { onFirstTimeout: pinned ? readTree : undefined });
+}
+
+/**
+ * 计算实际比对字节的 SHA-256。
  *
- * @param {string} text 内容。
+ * @param {string | Buffer} text 内容。
  * @returns {string} `sha256:<hex>`。
  */
 function digest(text) {
@@ -541,9 +564,14 @@ function targetPath(rel, packageRoot = PACKAGE_ROOT) {
  * @returns {Promise<string[]>} 仓库内相对路径列表。
  */
 async function collectPaths(ref) {
+  const listFiles = await fetchDirectoryReader(ref);
   const paths = ['SKILL.md'];
   for (const dir of ['references', 'templates', 'scripts', 'assets']) {
-    const names = await listUpstreamDir(ref, dir);
+    const path = `${UPSTREAM.pathPrefix}/${dir}`;
+    const names = listFiles(path);
+    if (!names) {
+      throw upstreamLayoutError(`上游清单中找不到目录 "${path}"（ref=${ref}）。请人工核对后再同步。`);
+    }
     for (const name of names) paths.push(`${dir}/${name}`);
     if (dir === 'assets' && names.length === 0) {
       // 上游 assets 含看板模板；变空说明结构变了，不能当「没有这个目录」放过。
@@ -551,6 +579,23 @@ async function collectPaths(ref) {
     }
   }
   return paths;
+}
+
+/** 不把一次少列的路径当作获准移除的文件，否则会留下不再受清单管理的旧副本。 */
+function checkOmittedPaths(ref, paths) {
+  const previous = readManifest();
+  if (!previous) return;
+  const listed = new Set(paths);
+  const omitted = Object.keys(previous.files).filter(rel => !listed.has(rel));
+  if (!omitted.length) return;
+  if (PINNED_REF.test(ref) && typeof previous.ref === 'string'
+      && previous.ref.toLowerCase() === ref.toLowerCase()) {
+    throw incompleteCheckError(`同一固定提交的目录缺少已登记路径：${omitted.join('、')}。请核对清单。`);
+  }
+  const remaining = omitted.filter(rel => existsSync(targetPath(rel)));
+  if (remaining.length) {
+    throw upstreamLayoutError(`上游不再列出本地旧文件：${remaining.join('、')}。请人工核对删除或改名，未写入。`);
+  }
 }
 
 /**
@@ -794,32 +839,37 @@ async function main() {
       + `已枚举: ${paths.join(', ')}`
     );
   }
+  checkOmittedPaths(ref, paths);
   console.log(`待核对: ${paths.length} 个文件\n`);
 
   const manifest = { version: 1, ref, files: {} };
   const report = [];
 
+  const fetchUpstream = createUpstreamReader(ref);
   for (const rel of paths) {
-    const remote = await fetchUpstream(ref, rel);
+    const remote = await fetchUpstream(rel);
     if (remote === undefined) {
       report.push({ rel, status: 'upstream-missing' });
       continue;
     }
-    const local = targetPath(rel);
-    const current = existsSync(local) ? readFileSync(local, 'utf8') : undefined;
-    const remoteDigest = digest(remote);
-    manifest.files[rel] = remoteDigest;
+    const path = targetPath(rel);
+    const current = currentFile(PACKAGE_ROOT, path);
+    manifest.files[rel] = digest(remote);
+    if (current && digest(current) === manifest.files[rel]) {
+      report.push({ rel, status: 'same' });
+      continue;
+    }
 
-    if (current === undefined) report.push({ rel, status: 'new', remoteDigest });
-    else if (digest(current) === remoteDigest) report.push({ rel, status: 'same', remoteDigest });
+    // 预览后的写入必须同时认准已读到的原件和已算出摘要的新内容。
+    const file = { path, current, content: remote };
+    if (!current) report.push({ rel, status: 'new', file });
     else {
-      const currentLines = current.split('\n').length;
+      const currentLines = current.toString('utf8').split('\n').length;
       const remoteLines = remote.split('\n').length;
       report.push({
         rel,
         status: 'changed',
-        remoteDigest,
-        localDigest: digest(current),
+        file,
         localLines: currentLines,
         remoteLines: remoteLines,
         delta: remoteLines - currentLines
@@ -884,16 +934,11 @@ async function main() {
     return;
   }
 
-  for (const entry of [...changed, ...added]) {
-    const remote = await fetchUpstream(ref, entry.rel);
-    const local = targetPath(entry.rel);
-    withWrites(`写入上游副本 ${entry.rel}`, () => {
-      mkdirSync(dirname(local), { recursive: true });
-      writeFileSync(local, remote, 'utf8');
-    });
-    console.log(`  ✔ 已更新 ${entry.rel}`);
-  }
-  withWrites('记录同步 ref', () => writeManifest(manifest, ref));
+  const updates = [...changed, ...added];
+  withWrites('合并上游副本和同步记录', () => {
+    commitSync(manifest, ref, PACKAGE_ROOT, updates.map(entry => entry.file));
+  });
+  for (const entry of updates) console.log(`  ✔ 已更新 ${entry.rel}`);
   console.log('\n合并完成。请重跑测试与故障注入确认门禁仍可信。');
 }
 
@@ -931,15 +976,27 @@ function readManifest(packageRoot = PACKAGE_ROOT) {
  *   测试就会把真实的两份数据文件写坏（本轮变异时真的发生过）。
  */
 export function writeManifest(manifest, ref, packageRoot = PACKAGE_ROOT) {
-  /* 闸门放在**第一行**：本函数一进来就写盘，任何调用方忘了包 withWrites()
-     都会在这里抛错，而不是先写坏 manifest 再说。 */
   assertWritesAllowed('写 tools/upstream-manifest.json 与 upstream.json');
-  const manifestFile = join(packageRoot, 'tools', 'upstream-manifest.json');
-  mkdirSync(dirname(manifestFile), { recursive: true });
-  writeFileSync(manifestFile, `${JSON.stringify(manifest, null, 2)}\n`, 'utf8');
+  commitSync(manifest, ref, packageRoot, []);
+}
 
+/** 仅内部合并可携带已核对的正文；导出的记账入口不接收额外的写入路径。 */
+function commitSync(manifest, ref, packageRoot, files) {
+  assertWritesAllowed('写上游副本和同步记录');
+  const manifestFile = join(packageRoot, 'tools', 'upstream-manifest.json');
   const upstreamFile = join(packageRoot, 'upstream.json');
-  const previous = existsSync(upstreamFile) ? JSON.parse(readFileSync(upstreamFile, 'utf8')) : {};
+  const current = currentFile(packageRoot, upstreamFile);
+  let previous = {};
+  if (current) {
+    try {
+      previous = JSON.parse(current.toString('utf8'));
+    } catch (cause) {
+      throw new Error('无法解析 upstream.json，请先核对来源记录。', { cause });
+    }
+    if (!previous || typeof previous !== 'object' || Array.isArray(previous)) {
+      throw new Error('upstream.json 的来源记录必须是一个对象。');
+    }
+  }
 
   /* **保留本函数不负责的字段。**
      曾经的写法是白名单重建 next，只留 repository/path/ref/syncedAt/
@@ -958,9 +1015,12 @@ export function writeManifest(manifest, ref, packageRoot = PACKAGE_ROOT) {
     syncedAt: new Date().toISOString(),
     fileCount: Object.keys(manifest.files).length
   };
-  const next = { ...previous, ...managed };
-
-  writeFileSync(upstreamFile, `${JSON.stringify(next, null, 2)}\n`, 'utf8');
+  const json = value => `${JSON.stringify(value, null, 2)}\n`;
+  applyPlan(packageRoot, [
+    ...files,
+    { path: manifestFile, current: currentFile(packageRoot, manifestFile), content: json(manifest) },
+    { path: upstreamFile, current, content: json({ ...previous, ...managed }) }
+  ]);
   console.log(`  已记录 tools/upstream-manifest.json 与 upstream.json`);
 }
 

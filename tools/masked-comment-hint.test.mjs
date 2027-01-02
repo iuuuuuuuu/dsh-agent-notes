@@ -82,7 +82,8 @@ test('explainMaskedCommentSections: 指名未闭合的那一行', () => {
   const root = mkdtempSync(join(tmpdir(), 'notes-masked-'));
   try {
     mkdirSync(join(root, 'implemented', 'bug-fix'), { recursive: true });
-    writeFileSync(join(root, 'implemented', 'bug-fix', '2026-10-22-x.md'), NOTE_WITH_UNCLOSED, 'utf8');
+    const prose = NOTE_UNCLOSED_PROSE.replace('：\n\n<!--', '：<!--');
+    writeFileSync(join(root, 'implemented', 'bug-fix', '2026-10-22-x.md'), prose, 'utf8');
     const out = explainMaskedCommentSections(
       root,
       'format: implemented/bug-fix/2026-10-22-x.md — missing one of ["## Consequences"]\n'
@@ -92,6 +93,25 @@ test('explainMaskedCommentSections: 指名未闭合的那一行', () => {
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+test('explainMaskedCommentSections: 区分行内示例和散文，只定位尚未闭合的起点', t => {
+  const root = mkdtempSync(join(tmpdir(), 'notes-masked-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  mkdirSync(join(root, 'implemented', 'bug-fix'), { recursive: true });
+  const rel = 'implemented/bug-fix/2026-10-22-x.md';
+  const hint = text => {
+    writeFileSync(join(root, rel), text);
+    return explainMaskedCommentSections(root, `format: ${rel} — missing ## Alternatives considered\n`);
+  };
+  assert.equal(hint(NOTE_WITH_UNCLOSED), '');
+  assert.equal(hint('示例 ``内含 ` 和 <!--``。'), '');
+  assert.equal(hint('~~~html\n<!-- 未闭合围栏中的示例'), '');
+  assert.match(hint('转义后不是代码：\\`<!--\\`'), /第 1 行有未闭合的 `<!--`/);
+  assert.match(hint('双反引号的结束标记被转义：``<!--\\```'), /第 1 行有未闭合的 `<!--`/);
+  assert.equal(hint('双反斜杠不转义结束标记：``<!--\\\\``'), '');
+  const later = ['<!-- 先前的注释', '~~~', '`-->`', '示例 `<!--`', '<!-- 真注释'].join('\r\n');
+  assert.match(hint(later), /第 5 行有未闭合的 `<!--`/);
 });
 
 test('explainMaskedCommentSections: 闭合的注释不产生提示（不制造假警报）', () => {
@@ -121,9 +141,33 @@ test('runGate(format): 真未闭合的散文注释仍红，且把成因附在 st
     assert.notEqual(r.exitCode, 0);
     assert.match(r.stderr, /missing one of/, '原报错必须保留（不能被我这句话盖掉）');
     assert.match(r.stderr, /有未闭合的 `<!--`/, '必须指名行号');
+    assert.match(r.stderr, /第 9 行有未闭合的 `<!--`/);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+test('runGate(format): 正文缺备选小节时只报原错误，不把行内或围栏示例当成注释', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'notes-masked-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  mkdirSync(join(root, 'implemented', 'bug-fix'), { recursive: true });
+  const examples = [
+    '正文展示 `<!--`。',
+    '~~~html\n<!-- 示例\n~~~',
+    '   ````md\n```\n~~~\n```` 不是结尾\n<!-- 示例\n   ````` \t'
+  ];
+  const lines = NOTE_WITH_UNCLOSED.replace('## Alternatives considered', '').split('\n');
+  const errors = [];
+  for (const [i, example] of examples.entries()) {
+    const rel = `implemented/bug-fix/2026-10-22-example-${i}.md`;
+    writeFileSync(join(root, rel), lines.with(6, example).join('\n'));
+    errors.push(`format: ${rel} — missing ## Alternatives considered / ## 备选方案`);
+  }
+  const r = await runGate('format', { cwd: root, notesRoot: root });
+  assert.equal(r.passed, false);
+  assert.equal(r.exitCode, 1);
+  assert.deepEqual(r.stderr.match(/^format: .+$/gm), errors);
+  assert.doesNotMatch(r.stderr, /补充：|未闭合的/);
 });
 
 test('runGate(format): 行内代码里写 `<!--` 是合法内容，必须绿（2026-10-24 修复）', async () => {

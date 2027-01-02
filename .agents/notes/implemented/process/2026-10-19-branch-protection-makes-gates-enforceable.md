@@ -2,6 +2,9 @@
 
 Status: implemented
 
+> **同步流程**：[上游同步候选](./2027-01-02-reviewed-upstream-sync.md)按本篇的严格 `verify` 要求交由维护者提 PR，
+> 不依赖直推、豁免或修改保护。下文远端实测记录对应当时配置，不是候选工作流对远端状态的复验。
+
 > 同属**流程补齐**这条线。
 > 覆盖门禁（本地那半道）见
 > [2026-10-18-notes-coverage-gate.md](./2026-10-18-notes-coverage-gate.md)，

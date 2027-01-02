@@ -7,13 +7,13 @@
  */
 import { strict as assert } from 'node:assert';
 import { createHash } from 'node:crypto';
-import { existsSync, readFileSync, readdirSync, statSync, mkdtempSync, mkdirSync, writeFileSync, copyFileSync, rmSync } from 'node:fs';
+import { existsSync, readFileSync, readdirSync, statSync, mkdtempSync, mkdirSync, writeFileSync, copyFileSync, cpSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { test } from 'node:test';
 
-import { isEnvironmentUnavailable, retryTransport, classifyFailure, httpStatusError } from './sync-upstream.mjs';
+import { checkLocalAgainstManifest, isEnvironmentUnavailable, retryTransport, classifyFailure, httpStatusError } from './sync-upstream.mjs';
 import { createServer } from 'node:http';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
@@ -41,8 +41,8 @@ function runSync(args) {
 const SNAPSHOT_SKIP = new Set(['.git', 'node_modules', '.probe']);
 
 /**
- * 拦截脚本源码：**只替换 `globalThis.fetch`**（外部依赖那一层），
- * 被测逻辑（分类、计数、退出码、写盘闸门）全部真跑。
+ * 拦截脚本源码：网络只替换 `globalThis.fetch`；回滚用例另在隔离副本中使一次写入失败。
+ * 被测逻辑（分类、计数、退出码、写盘闸门和恢复）全部真跑。
  *
  * ## 为什么必须拦在 fetch 这一层，而不是去 mock 被测函数
  *
@@ -58,12 +58,33 @@ const SNAPSHOT_SKIP = new Set(['.git', 'node_modules', '.probe']);
  * 「5xx 有没有重试」这种断言只能靠计数，改判据而没重试时消息是一样的。
  */
 const INTERCEPT_SOURCE = `
-import { readFileSync } from 'node:fs';
+import fs, { readFileSync } from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import { resolve } from 'node:path';
 
 const MODE = process.env.INTERCEPT_MODE ?? '503';
 const manifestPath = resolve(process.env.INTERCEPT_MANIFEST);
 const rels = Object.keys(JSON.parse(readFileSync(manifestPath, 'utf8')).files ?? {});
+const missing = rels.find(rel => rel.startsWith('references/'));
+if (MODE === 'omitted') rels.splice(rels.indexOf(missing), 1);
+
+// 只在隔离子进程把一次目标写入指向已有目录，触发真实文件系统错误，不依赖用户权限。
+const failAt = process.env.INTERCEPT_FAIL_AT;
+if (failAt) {
+  let target = resolve(failAt === 'second' ? 'skills/agent-notes/' + missing : failAt);
+  const first = MODE === 'matching' ? manifestPath : resolve('skills/agent-notes/SKILL.md');
+  const before = readFileSync(first);
+  const { writeFileSync, renameSync } = fs;
+  function destination(path) {
+    if (path !== target) return path;
+    target = undefined; // 不阻止恢复。
+    console.error('INTERCEPT-WRITE partial=' + !readFileSync(first).equals(before));
+    return process.cwd();
+  }
+  fs.writeFileSync = (path, ...args) => writeFileSync(destination(path), ...args);
+  fs.renameSync = (from, to) => renameSync(from, destination(to));
+  syncBuiltinESMExports();
+}
 
 /* 按 jsDelivr packages 端点的形状造目录树。 */
 const root = { type: 'gh', name: 'gh', files: [] };
@@ -91,15 +112,52 @@ globalThis.fetch = async (input) => {
   process.stderr.write('INTERCEPT-CALL #' + call + ' ' + url + '\\n');
 
   if (url.includes('data.jsdelivr.com')) {
+    if (MODE === 'tree-connect') {
+      const cause = Object.assign(new Error('connect timeout'), { code: 'UND_ERR_CONNECT_TIMEOUT' });
+      throw new TypeError('fetch failed', { cause });
+    }
+    if (MODE === 'tree-503' || MODE === 'tree-retry-limit') return new Response('busy', { status: 503 });
+    if (MODE.startsWith('tree-')) throw new DOMException('目录响应超时', 'TimeoutError');
+    if (MODE === 'directory-404') return new Response('unknown', { status: 404 });
+    if (MODE === 'directory-limited') return new Response('slow down', { status: 429 });
+    if (MODE === 'directory-cancel') throw new DOMException('取消', 'AbortError');
     return new Response(JSON.stringify(root), {
       status: 200, headers: { 'content-type': 'application/json' }
     });
   }
+  if (url.startsWith('https://api.github.com/')) {
+    if (MODE === 'tree-retry-limit') return new Response('busy', { status: 503 });
+    const prefix = 'skills/write-notes-like-deepseek/';
+    const folders = ['references', 'templates', 'scripts', 'assets'];
+    const tree = folders.map(dir => ({ type: 'tree', path: prefix + dir }));
+    for (const rel of rels) tree.push({ type: 'blob', path: prefix + rel });
+    tree.push({ type: 'blob', path: 'other/scripts/extra.ts' },
+      { type: 'blob', path: prefix + 'scripts/nested/extra.ts' });
+    if (MODE === 'tree-timeout') throw new DOMException('备用目录响应超时', 'TimeoutError');
+    if (MODE === 'tree-new' && !rels.includes('scripts/new.ts')) tree.push({ type: 'blob', path: prefix + 'scripts/new.ts' });
+    return Response.json({ truncated: MODE === 'tree-short', tree });
+  }
+  if (MODE === 'omitted' || MODE === 'matching') {
+    const rel = decodeURIComponent(url.split('/skills/write-notes-like-deepseek/')[1]);
+    return new Response(readFileSync(resolve('skills/agent-notes', rel)));
+  }
+  if (MODE.startsWith('tree-')) return new Response('备用目录中的新内容');
 
-  if (MODE === 'socket') {
+  const firstFile = url.includes('raw.githubusercontent.com') && url.endsWith('/SKILL.md');
+  if (MODE === 'changed-source') {
+    if (firstFile && call === 2) throw new DOMException('超时', 'TimeoutError');
+    return new Response(firstFile ? '恢复后的另一份正文' : '已核对的正文');
+  }
+  if (MODE === 'timeout' || (MODE === 'slow' && firstFile)) {
+    throw new DOMException('超时', 'TimeoutError');
+  }
+  if (MODE === 'cancel') throw new DOMException('已取消', 'AbortError');
+  if (MODE === 'limited') return new Response('slow down', { status: 429 });
+  if (MODE === 'socket' || (MODE === 'recover' && firstFile)) {
     const cause = Object.assign(new Error('other side closed'), { code: 'UND_ERR_SOCKET' });
     throw new TypeError('terminated', { cause });
   }
+  if (MODE === 'recover' || MODE === 'slow') return new Response('实际内容不同', { status: 200 });
   if (MODE === 'all404') return new Response('not found', { status: 404 });
   return new Response('service unavailable', { status: 503 });
 };
@@ -123,11 +181,13 @@ function manifestEntryCount() {
 /**
  * 起一次「网络边界被拦住」的真实 CLI 运行。
  *
- * @param {'503' | 'all404' | 'socket'} mode 拦截模式。
+ * @param {string} mode 拦截模式。
  * @param {string[]} [args] CLI 参数。
- * @param {{ sandbox?: boolean }} [options] `sandbox=true` 时在**仓库的隔离副本**里跑
+ * @param {{ sandbox?: boolean, omitLocal?: string, failAt?: string }} [options] `sandbox=true` 时在**仓库的隔离副本**里跑
  *   （脚本 + 两份数据文件都是副本）—— 凡是要走写盘路径的用例都必须用它。
- * @returns {{ code: number, out: string, fileCalls: number, manifestCalls: number, sandboxRoot?: string, manifestPath: string }} 结果与请求计数。
+ * @returns {{ code: number, out: string, fileCalls: number, fileUrls: string[], manifestCalls: number,
+ *   manifestUrls: string[], changes: string[], sandboxRoot?: string, manifestPath: string, entries?: string[],
+ *   retry?: () => import('node:child_process').SpawnSyncReturns<string> }} 结果与请求计数；故障用例可原地重试。
  */
 function runSyncIntercepted(mode, args = ['--check'], options = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'sync-intercept-'));
@@ -144,8 +204,14 @@ function runSyncIntercepted(mode, args = ['--check'], options = {}) {
          2026-10-18-ci-vendored-tampered-by-tests.md` 早记过同一类事故。 */
       mkdirSync(join(dir, 'tools'), { recursive: true });
       copyFileSync(join(PACKAGE_ROOT, 'tools', 'sync-upstream.mjs'), join(dir, 'tools', 'sync-upstream.mjs'));
+      cpSync(join(PACKAGE_ROOT, 'lib', 'file-batch.js'), join(dir, 'lib', 'file-batch.js'));
       copyFileSync(join(PACKAGE_ROOT, 'tools', 'upstream-manifest.json'), join(dir, 'tools', 'upstream-manifest.json'));
       copyFileSync(join(PACKAGE_ROOT, 'upstream.json'), join(dir, 'upstream.json'));
+      if (mode === 'omitted' || options.failAt) {
+        const source = join(PACKAGE_ROOT, 'skills', 'agent-notes');
+        const omit = options.omitLocal && join(source, options.omitLocal);
+        cpSync(source, join(dir, 'skills', 'agent-notes'), { recursive: true, filter: path => path !== omit });
+      }
       root = dir;
       script = join(dir, 'tools', 'sync-upstream.mjs');
       manifestFile = join(dir, 'tools', 'upstream-manifest.json');
@@ -153,7 +219,10 @@ function runSyncIntercepted(mode, args = ['--check'], options = {}) {
 
     const preload = join(dir, 'intercept.mjs');
     writeFileSync(preload, INTERCEPT_SOURCE, 'utf8');
-    const result = spawnSync(NODE, ['--import', pathToFileURL(preload).href, script, ...args], {
+    const before = options.sandbox ? snapshotTree(root) : undefined;
+    const failAt = options.sandbox ? options.failAt : undefined;
+    const entries = failAt ? readdirSync(root, { recursive: true }).sort() : undefined;
+    const run = (fault = '') => spawnSync(NODE, ['--import', pathToFileURL(preload).href, script, ...args], {
       cwd: root,
       encoding: 'utf8',
       windowsHide: true,
@@ -161,18 +230,26 @@ function runSyncIntercepted(mode, args = ['--check'], options = {}) {
       env: {
         ...process.env,
         INTERCEPT_MODE: mode,
+        INTERCEPT_FAIL_AT: fault,
         INTERCEPT_MANIFEST: manifestFile
       }
     });
+    const result = run(failAt);
     const out = `${result.stdout ?? ''}${result.stderr ?? ''}`;
     const lines = out.split('\n').filter((line) => line.includes('INTERCEPT-CALL'));
+    const urls = lines.map(line => line.split(' ').at(-1));
+    const isDirectory = url => ['data.jsdelivr.com', 'api.github.com'].includes(new URL(url).hostname);
+    const manifestUrls = urls.filter(isDirectory);
+    const fileUrls = urls.filter(url => !isDirectory(url));
     return {
       code: result.status ?? -1,
       out,
-      fileCalls: lines.filter((line) => line.includes('fastly.jsdelivr.net')).length,
-      manifestCalls: lines.filter((line) => line.includes('data.jsdelivr.com')).length,
+      fileCalls: fileUrls.length, fileUrls,
+      manifestCalls: manifestUrls.length, manifestUrls,
+      changes: before ? diffSnapshots(before, snapshotTree(root)) : [],
       sandboxRoot: options.sandbox === true ? root : undefined,
-      manifestPath: manifestFile
+      manifestPath: manifestFile,
+      entries, retry: failAt ? () => run() : undefined
     };
   } finally {
     /* 副本要留到断言之后才能删 —— 由调用方在 finally 里删，这里只清 preload 所在目录
@@ -495,10 +572,203 @@ test('口径表：认类别不认措辞 —— HTTP 状态、传输层、认不�
   assert.equal(env(new Error('404 Not Found')), false, '认不出来的默认按真差异处理');
 });
 
+test('固定目录：超时后只采用同提交的一棵完整树，仍核对远端新增和变化的正文', () => {
+  const { ref } = JSON.parse(readFileSync(join(PACKAGE_ROOT, 'upstream.json'), 'utf8'));
+  const slug = 'czm15053/write-notes-like-deepseek';
+  const result = runSyncIntercepted('tree-new');
+  assert.equal(result.code, 1, result.out);
+  assert.deepEqual(result.manifestUrls, [
+    `https://data.jsdelivr.com/v1/packages/gh/${slug}@${ref}`,
+    `https://api.github.com/repos/${slug}/git/trees/${ref}?recursive=1`
+  ]);
+  assert.equal(result.fileCalls, manifestEntryCount() + 1);
+  assert.ok(result.fileUrls.every(url => url.startsWith(`https://raw.githubusercontent.com/${slug}/${ref}/skills/write-notes-like-deepseek/`)));
+  assert.match(result.out, /新增 1/);
+  assert.match(result.out, /scripts[/]new[.]ts/);
+  assert.doesNotMatch(result.out, /extra[.]ts/);
+});
+
+test('固定目录：连接中断和 503 在原次数内用同一提交换源，连续故障仍拒绝', () => {
+  for (const mode of ['tree-connect', 'tree-503', 'tree-retry-limit']) {
+    const r = runSyncIntercepted(mode);
+    const hosts = ['data.jsdelivr.com', 'api.github.com'];
+    const failed = mode === 'tree-retry-limit';
+    if (failed) hosts.push('data.jsdelivr.com');
+    assert.deepEqual(r.manifestUrls.map(url => new URL(url).hostname), hosts);
+    assert.equal(r.code, failed ? 2 : 1, r.out);
+    assert.equal(r.fileCalls, failed ? 0 : manifestEntryCount());
+  }
+});
+
+test('固定目录：截断或双端超时不使用本地清单替代，不写入；限流、取消、404 和分支不换源', () => {
+  for (const [mode, code, count, ref] of [
+    ['tree-short', 2, 2], ['tree-timeout', 2, 2], ['tree-timeout', 2, 1, 'main'],
+    ['directory-404', 1, 1], ['directory-limited', 2, 1], ['directory-cancel', 2, 1]
+  ]) {
+    const result = runSyncIntercepted(mode, ref ? ['--yes', '--ref', ref] : ['--yes'], { sandbox: true });
+    try {
+      assert.equal(result.code, code, result.out);
+      assert.equal(result.manifestCalls, count, result.out);
+      assert.equal(result.fileCalls, 0);
+      assert.deepEqual(result.changes, []);
+      assert.doesNotMatch(result.out, /无需合并|已是最新/);
+    } finally {
+      rmSync(result.sandboxRoot, { recursive: true, force: true });
+    }
+  }
+});
+
+test('目录少列原有文件：同一提交不缩减基线，切换版本也不留下清单外的旧副本', () => {
+  for (const [args, code] of [[['--check'], 2], [['--yes'], 2], [['--ref', 'f'.repeat(40), '--yes'], 1]]) {
+    const result = runSyncIntercepted('omitted', args, { sandbox: true });
+    try {
+      assert.equal(result.code, code, result.out);
+      assert.match(result.out, /references[/]/);
+      assert.doesNotMatch(result.out, /无需合并|已记录|合并完成/);
+      assert.deepEqual(result.changes, []);
+    } finally {
+      rmSync(result.sandboxRoot, { recursive: true, force: true });
+    }
+  }
+});
+
+test('目录少列原有文件：同提交大小写等价，人工移除旧文件后仅新提交可以更新记录', () => {
+  const { ref, files } = JSON.parse(readFileSync(join(PACKAGE_ROOT, 'tools', 'upstream-manifest.json'), 'utf8'));
+  const omitLocal = Object.keys(files).find(rel => rel.startsWith('references/'));
+  const equivalent = ref === ref.toUpperCase() ? ref.toLowerCase() : ref.toUpperCase();
+  assert.ok(omitLocal && equivalent !== ref);
+  for (const [target, mode, code] of [
+    [equivalent, '--check', 2], [equivalent, '--yes', 2], ['e'.repeat(40), '--yes', 0]
+  ]) {
+    const result = runSyncIntercepted('omitted', ['--ref', target, mode], { sandbox: true, omitLocal });
+    try {
+      assert.equal(result.code, code, result.out);
+      if (code === 2) {
+        assert.equal(result.fileCalls, 0);
+        assert.deepEqual(result.changes, []);
+      } else {
+        const next = JSON.parse(readFileSync(result.manifestPath, 'utf8'));
+        assert.equal(next.ref, target);
+        assert.deepEqual(next.files, Object.fromEntries(Object.entries(files).filter(([rel]) => rel !== omitLocal)));
+        assert.equal(result.changes.length, 2, '只更新清单和来源声明');
+      }
+    } finally {
+      rmSync(result.sandboxRoot, { recursive: true, force: true });
+    }
+  }
+});
+
+test('固定提交：单次枚举、重试仍指向同一正文，不得用本地副本掩盖差异', () => {
+  const { ref } = JSON.parse(readFileSync(join(PACKAGE_ROOT, 'upstream.json'), 'utf8'));
+  const result = runSyncIntercepted('recover');
+  assert.equal(result.manifestCalls, 1, '四个子目录必须从同一份清单读取');
+  assert.equal(result.code, 1, result.out);
+  assert.match(result.out, /变更 [1-9]/);
+  assert.equal(result.fileCalls, manifestEntryCount() + 1);
+  const repo = 'czm15053/write-notes-like-deepseek';
+  const path = 'skills/write-notes-like-deepseek/SKILL.md';
+  assert.deepEqual(result.fileUrls.slice(0, 2), [
+    `https://raw.githubusercontent.com/${repo}/${ref}/${path}`,
+    `https://gcore.jsdelivr.net/gh/${repo}@${ref}/${path}`
+  ]);
+  assert.ok(result.fileUrls.slice(2).every(url => url.startsWith(`https://raw.githubusercontent.com/${repo}/${ref}/`)));
+});
+
+test('固定提交：首端超时只换源一次，备用端有差异仍须判红', () => {
+  const recovered = runSyncIntercepted('slow');
+  assert.equal(recovered.code, 1, recovered.out);
+  assert.match(recovered.out, /变更 [1-9]/);
+  assert.equal(recovered.fileCalls, manifestEntryCount() + 1);
+  const hosts = ['raw.githubusercontent.com', 'gcore.jsdelivr.net'];
+  assert.deepEqual(recovered.fileUrls.slice(0, 2).map(url => new URL(url).hostname), hosts);
+  assert.ok(recovered.fileUrls.slice(2).every(url => new URL(url).hostname === hosts[1]));
+  const failed = runSyncIntercepted('timeout');
+  assert.equal(failed.code, 2, failed.out);
+  assert.match(failed.out, /无法校验上游/);
+  assert.deepEqual(failed.fileUrls.map(url => new URL(url).hostname), hosts);
+});
+
+test('固定提交：取消和限流不得换源，分支超时不得重试', () => {
+  for (const mode of ['cancel', 'limited', 'timeout']) {
+    const args = mode === 'timeout' ? ['--check', '--ref', 'main'] : ['--check'];
+    const result = runSyncIntercepted(mode, args);
+    assert.equal(result.code, 2, result.out);
+    assert.equal(result.fileCalls, 1);
+    assert.equal(new URL(result.fileUrls[0]).hostname, mode === 'timeout' ? 'fastly.jsdelivr.net' : 'raw.githubusercontent.com');
+  }
+});
+
+test('固定提交：只写入比对过的字节，不能在首端恢复后重取另一份正文', () => {
+  const result = runSyncIntercepted('changed-source', ['--yes'], { sandbox: true });
+  try {
+    assert.equal(result.code, 0, result.out);
+    assert.deepEqual(checkLocalAgainstManifest({ packageRoot: result.sandboxRoot }), { mismatched: [], missing: [] });
+    assert.equal(readFileSync(join(result.sandboxRoot, 'skills', 'agent-notes', 'SKILL.md'), 'utf8'), '已核对的正文');
+    assert.equal(result.fileCalls, manifestEntryCount() + 1);
+  } finally {
+    rmSync(result.sandboxRoot, { recursive: true, force: true });
+  }
+});
+
+for (const [label, mode, failAt] of [
+  ['第二份正文', 'tree-new', 'second'],
+  ['摘要清单', 'tree-new', 'tools/upstream-manifest.json'],
+  ['来源记录', 'tree-new', 'upstream.json'],
+  ['无漂移仅刷新 ref 的来源记录', 'matching', 'upstream.json']
+]) {
+  test(`--yes 整批写入：${label}失败后恢复原状并允许原地重试`, t => {
+    const ref = 'd'.repeat(40);
+    const r = runSyncIntercepted(mode, ['--yes', '--ref', ref], { sandbox: true, failAt });
+    const root = r.sandboxRoot;
+    t.after(() => rmSync(root, { recursive: true, force: true }));
+    assert.equal(r.code, 1, r.out);
+    assert.match(r.out, /INTERCEPT-WRITE partial=true/, '故障必须发生在前一份文件确已替换后');
+    assert.match(r.out, /合并失败/);
+    if (mode === 'matching') assert.match(r.out, /变更 0｜新增 0/);
+
+    // 还原旧字节时 mtime 可以改变。先保存失败现场，重试不能掩盖半套更新或残留。
+    const original = JSON.parse(readFileSync(join(PACKAGE_ROOT, 'tools/upstream-manifest.json'), 'utf8'));
+    const skill = join('skills', 'agent-notes');
+    const files = Object.keys(original.files);
+    const watched = ['upstream.json', 'tools/upstream-manifest.json', ...files.map(rel => join(skill, rel))];
+    const afterFailure = {
+      changed: watched.filter(p => !readFileSync(join(root, p)).equals(readFileSync(join(PACKAGE_ROOT, p)))),
+      entries: readdirSync(root, { recursive: true }).sort(),
+      success: r.out.match(/已更新|已记录|合并完成/)?.[0]
+    };
+
+    const retry = r.retry();
+    assert.equal(retry.status, 0, retry.stderr);
+    const next = JSON.parse(readFileSync(r.manifestPath, 'utf8'));
+    const source = JSON.parse(readFileSync(join(root, 'upstream.json'), 'utf8'));
+    const added = mode === 'matching' ? [] : ['scripts/new.ts'];
+    assert.equal(next.ref, ref);
+    assert.equal(source.ref, ref);
+    assert.equal(source.fileCount, files.length + added.length);
+    const digest = `sha256:${createHash('sha256').update('备用目录中的新内容').digest('hex')}`;
+    assert.deepEqual(next.files, added.length ? Object.fromEntries([...files, ...added].map(rel => [rel, digest])) : original.files);
+    assert.deepEqual(checkLocalAgainstManifest({ packageRoot: root }), { mismatched: [], missing: [] });
+    const expected = [...r.entries, ...added.map(rel => join(skill, rel))].sort();
+    assert.deepEqual(readdirSync(root, { recursive: true }).sort(), expected);
+    assert.deepEqual(afterFailure, { changed: [], entries: r.entries, success: undefined });
+  });
+}
+
+test('可移动分支不会在重试中切换正文来源', () => {
+  const result = runSyncIntercepted('socket', ['--check', '--ref', 'main']);
+  assert.equal(result.code, 2);
+  assert.equal(result.fileCalls, 3);
+  assert.ok(result.fileUrls.every(url => url.startsWith('https://fastly.jsdelivr.net/gh/') && url.includes('@main/')));
+});
+
 test('5xx 是环境问题**且会被重试**：真跑 CLI + 拦网络边界，靠请求计数判定', () => {
   /* 消息断言证明不了重试 —— 不重试时消息一模一样。所以必须数请求次数。
-     期望：清单 4 次（collectPaths 每个目录一次）+ 文件端点 3 次（retryTransport 的 3 次尝试）。 */
+     期望：清单一次 + 文件端点 3 次（retryTransport 的 3 次尝试）。 */
   const r = runSyncIntercepted('503');
+  assert.equal(r.manifestCalls, 1);
+  assert.deepEqual(r.fileUrls.map(url => new URL(url).hostname), [
+    'raw.githubusercontent.com', 'gcore.jsdelivr.net', 'raw.githubusercontent.com'
+  ]);
   assert.equal(r.code, 2, `5xx 必须退 2（无法进行），实际 ${r.code}：\n${r.out}`);
   assert.match(r.out, /无法校验上游/, `必须说「无法校验」而不是「合并失败」：\n${r.out}`);
   assert.match(r.out, /503/, '要指出真实状态码');
@@ -522,6 +792,7 @@ test('全 404 不得报「一致」：必须判「没能完成校验」且零写
   assert.equal(after, before, '--check 不得改动 manifest');
   assert.equal(r.fileCalls, manifestEntryCount(),
     `清单里的每个文件都要真请求过（说明是真枚举出来的），实际 ${r.fileCalls}`);
+  assert.ok(r.fileUrls.every(url => new URL(url).hostname === 'raw.githubusercontent.com'), '文件 404 不换源重试');
 });
 
 test('全 404 的**写盘路径**也不许写：零写入比写坏好', () => {

@@ -24,6 +24,8 @@ import { fileURLToPath } from 'node:url';
 const PACKAGE_ROOT = fileURLToPath(new URL('..', import.meta.url));
 const SCRIPT = join(PACKAGE_ROOT, 'tools', 'notes-supersession.mjs');
 const NODE = process.execPath;
+const CONFIG = '.agents/notes-coverage.json';
+const HEADER = '# Agent Note: 决策\n\nStatus: implemented\n\n';
 
 /**
  * 造一个带门禁脚本的临时 git 仓库。
@@ -65,11 +67,12 @@ function makeRepo() {
  *
  * @param {string} dir 仓库目录。
  * @param {string[]} [args] 额外参数。
+ * @param {string} [cwd] 调用脚本的工作目录，默认从仓库根调用。
  * @returns {{ code: number, out: string }} 结果。
  */
-function run(dir, args = []) {
+function run(dir, args = [], cwd = dir) {
   const r = spawnSync(NODE, [join(dir, 'tools', 'notes-supersession.mjs'), ...args], {
-    cwd: dir, encoding: 'utf8', windowsHide: true, env: { ...process.env }
+    cwd, encoding: 'utf8', windowsHide: true, env: { ...process.env }
   });
   return { code: r.status ?? -1, out: `${r.stdout ?? ''}${r.stderr ?? ''}` };
 }
@@ -79,13 +82,46 @@ function run(dir, args = []) {
  *
  * @param {string} dir 仓库目录。
  * @param {string} rel 相对路径。
- * @param {string} body 正文。
+ * @param {string | Buffer} body 正文或原始配置字节。
  */
 function stageNote(dir, rel, body) {
   const full = join(dir, rel);
   mkdirSync(join(full, '..'), { recursive: true });
   writeFileSync(full, body, 'utf8');
   execFileSync('git', ['add', rel], { cwd: dir, encoding: 'utf8', windowsHide: true });
+}
+
+/** 用同一批实物分别验证索引和提交区间；只在临时仓库里提交。 */
+function runBoth(dir, cwd = dir) {
+  const staged = run(dir, [], cwd);
+  execFileSync('git', ['commit', '-q', '-m', 'check relations'], { cwd: dir, windowsHide: true });
+  return [staged, run(dir, ['--range', 'HEAD~1..HEAD'], cwd)];
+}
+
+for (const declared of [false, true]) {
+  test(`supersession: diff.relative 开启时从子目录${declared ? '核对新增笔记数' : '逐篇报告缺失声明'}`, () => {
+    const dir = makeRepo();
+    try {
+      const cwd = join(dir, '客户端', '测试 入口');
+      mkdirSync(cwd, { recursive: true });
+      execFileSync('git', ['config', 'diff.relative', 'true'], { cwd: dir, windowsHide: true });
+      const notes = [
+        ['.agents/notes/implemented/process/2026-02-01-新 流程.md', '[旧](2026-01-01-old.md)'],
+        ['.agents/notes/implemented/feature/2026-02-02-入口.md', 'Independent: 新的客户端入口']
+      ];
+      for (const [path, relation] of notes) stageNote(dir, path, HEADER + (declared ? relation : ''));
+      for (const { code, out } of runBoth(dir, cwd)) {
+        assert.equal(code, declared ? 0 : 1, out);
+        if (declared) {
+          assert.ok(out.includes(`：${notes.length} 篇新笔记`), out);
+        } else {
+          for (const [path] of notes) assert.ok(out.includes(path), `${path} 未被点名：${out}`);
+        }
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 }
 
 test('supersession: 新增笔记没声明关系 → 必须红', () => {
@@ -114,6 +150,48 @@ test('supersession: 用相对链接指向既有笔记 → 通过', () => {
   }
 });
 
+test('supersession: 译文链接核对快照中的主篇，不要求译文存在或使用笔记标题', () => {
+  const dir = makeRepo();
+  const folder = '.agents/notes/implemented/process';
+  try {
+    stageNote(dir, `${folder}/2026-01-01-old.zh.md`, '# 旧流程的中文译文');
+    stageNote(dir, `${folder}/2026-12-30-同批.md`, HEADER + '[译文](2026-01-01-old.zh.md)');
+    stageNote(dir, `${folder}/2026-12-31-引用.md`, HEADER + '[同批](../process/2026-12-30-同批.zh.md?lang=zh#问题)');
+    writeFileSync(join(dir, folder, '2026-01-01-old.md'), '# 工作区已不是笔记');
+    for (const { code, out } of runBoth(dir)) {
+      assert.equal(code, 0, out);
+      assert.ok(out.includes('：2 篇新笔记'), out);
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('supersession: 译文的笔记标题不能代替缺失或无效的主篇，也不能让自链通过', () => {
+  const dir = makeRepo();
+  const folder = '.agents/notes/implemented/process';
+  const cases = [
+    ['missing', '2026-12-31-old'], ['invalid', '2026-01-01-old'], ['self', '2026-12-31-self']
+  ];
+  try {
+    stageNote(dir, `${folder}/2026-01-01-old.md`, '# 普通说明');
+    stageNote(dir, '.agents/notes/implemented/feature/2026-12-31-old.md', HEADER + 'Independent: 同名但不同分类');
+    writeFileSync(join(dir, folder, '2026-12-31-old.md'), HEADER); // 只在工作区有同路径主篇。
+    const sources = cases.map(([name, target]) => {
+      const path = `${folder}/2026-12-31-${name}.md`;
+      stageNote(dir, `${folder}/${target}.zh.md`, HEADER);
+      stageNote(dir, path, HEADER + `[译文](./${target}.zh.md#问题)`);
+      return path;
+    });
+    for (const { code, out } of runBoth(dir)) {
+      assert.equal(code, 1, out);
+      for (const path of sources) assert.ok(out.includes(path), `${path} 未被点名：${out}`);
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('supersession: markdown 的三种合法链接写法都要认', () => {
   /* 实测确认过：原正则只认 `[a](b.md)`，漏掉后两种合法写法 ——
      于是「写了链接却被判没有」，而提示让人去加链接，他明明已经加了。
@@ -134,6 +212,33 @@ test('supersession: markdown 的三种合法链接写法都要认', () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  }
+});
+
+test('supersession: 文件名中的单层成对括号和编码写法等价，链接仍需闭合', () => {
+  const dir = makeRepo();
+  const folder = '.agents/notes/implemented/process';
+  const file = '2026-12-29-方案(二).md';
+  // 看板的 encodeURIComponent 样本只编码中文，另测显式编码的圆括号。
+  const names = [file, encodeURIComponent(file), file.replace('(', '%28').replace(')', '%29')];
+  try {
+    stageNote(dir, `${folder}/${file}`, HEADER + 'Independent: 另一项决定');
+    for (const [index, name] of names.entries()) {
+      stageNote(dir, `${folder}/2026-12-30-${index}.md`, HEADER + `[第二方案](./${name}?view=full#problem)`);
+    }
+    for (const { code, out } of runBoth(dir)) {
+      assert.equal(code, 0, out);
+      assert.ok(out.includes(`：${names.length + 1} 篇新笔记`), out);
+    }
+
+    const unclosed = `${folder}/2026-12-31-unclosed.md`;
+    stageNote(dir, unclosed, HEADER + `[缺结束括号](./${file}?view=full#problem`);
+    for (const { code, out } of runBoth(dir)) {
+      assert.equal(code, 1, out);
+      assert.ok(out.includes(unclosed), out);
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
 });
 
@@ -171,6 +276,223 @@ test('supersession: 自链、非笔记、未收录路径和代码示例都不能
       const { code, out } = run(dir);
       assert.equal(code, 1, `${invalid} 不应放行：${out}`);
       assert.ok(out.includes(rel), '必须明确指出未声明关系的笔记');
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('supersession: 正文接受中文编码、空格和锚点，引用及围栏之后的真链接仍有效', () => {
+  const dir = makeRepo();
+  const links = [
+    '> 见 [同批](../feature/2026-01-02-有%20空格.md#决策)',
+    '[同批](../feature/2026-01-02-%E6%9C%89%20%E7%A9%BA%E6%A0%BC.md?lang=zh#决策)',
+    '> ~~~md\n> 示例\n> ~~~\n[正文](2026-01-01-old.md)',
+    '> ```md\n> 未闭合的引用围栏\n\n[正文](2026-01-01-old.md)',
+    '- 复核依据：\n  - 与既有决定一致：\n    [旧](2026-01-01-old.md)',
+    '- ```md\n  示例\n  ```\n[旧](2026-01-01-old.md)',
+    '- > 见 [旧](2026-01-01-old.md)',
+    '- > `未闭合的标记\n  >\n  > [旧](2026-01-01-old.md)`',
+    '- 正文\n  - 见下\n\n    > [旧](2026-01-01-old.md)',
+    '- > ```md\n  > 示例\n  > ```\n  > [旧](2026-01-01-old.md)',
+    '- > ~~~md\n  > 未闭合\n  [旧](2026-01-01-old.md)',
+    '- > ~~~md\n  > 未闭合\n- [旧](2026-01-01-old.md)',
+    '\\![正文](2026-01-01-old.md)', '\\\\[正文](2026-01-01-old.md)'
+  ];
+  try {
+    stageNote(dir, '.agents/notes/implemented/feature/2026-01-02-有 空格.md', HEADER + 'Independent: 另一项决定');
+    for (const [index, link] of links.entries()) {
+      stageNote(dir, `.agents/notes/implemented/process/2026-02-01-valid-${index}.md`, HEADER + link);
+    }
+    for (const { code, out } of runBoth(dir)) {
+      assert.equal(code, 0, out);
+      assert.ok(out.includes(`${links.length + 1} 篇新笔记`), out);
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('supersession: 缩进、引用围栏、转义、非正文声明与无效编码不构成关联', () => {
+  const dir = makeRepo();
+  const link = '[例子](2026-01-01-old.md)';
+  const examples = {
+    indent: `    ${link}`, tab: `\t${link}`, mixed: `  \t${link}`, quotedIndent: `>     ${link}`,
+    quotedFence: '> ```md\n> ' + link + '\n> ```',
+    nestedFence: `> > ~~~md\n> > ${link}\n> > ~~~`,
+    listFence: '- ```md\n  ' + link + '\n  ```',
+    nestedListFence: `- 示例：\n  - ~~~md\n    ${link}\n    ~~~`,
+    listQuote: `- > ~~~md\n  > ${link}\n  > ~~~`,
+    listQuoteTicks: '- > ```md\n  > ' + link + '\n  > ```',
+    nestedListQuote: `- 示例：\n  - 引文：\n\n    > ~~~md\n    > ${link}\n    > ~~~`,
+    quoteListQuote: `> 1. > ~~~md\n>    > ${link}\n>    > ~~~`,
+    quotedMarkerInCode: `- > ~~~md\n  > > ~~~\n  > ${link}\n  > ~~~`,
+    listQuoteReason: '- > Independent: 仅示例', listQuoteIndent: `- >     ${link}`,
+    listCode: `- 示例：\n\n      ${link}`,
+    quotedReason: '> Independent: 这是引文', comment: '<!--\nIndependent: 这是注释\n-->',
+    codeReason: '``示例\nIndependent: 这是代码\n``',
+    codeAfterPair: '\\\\`' + link + '`', escapedEnd: '[例子\\](2026-01-01-old.md)',
+    escaped: `\\${link}`, image: `!${link}`,
+    reference: '[例子][id]\n\n[id]: 2026-01-01-old.md',
+    double: '[例子](../feature/2026-01-02-有%2520空格.md)', control: '[例子](%01/../2026-01-01-old.md)',
+    invalid: '[例子](%ZZ/../2026-01-01-old.md)', absolute: '[例子](%2F2026-01-01-old.md)',
+    scheme: '[例子](file%3A/../2026-01-01-old.md)', backslash: '[例子](%5C/../2026-01-01-old.md)'
+  };
+  try {
+    stageNote(dir, '.agents/notes/implemented/feature/2026-01-02-有 空格.md', HEADER + 'Independent: 另一项决定');
+    const paths = Object.entries(examples).map(([name, text]) => {
+      const path = `.agents/notes/implemented/process/2026-02-01-${name}.md`;
+      stageNote(dir, path, HEADER + text);
+      return path;
+    });
+    for (const { code, out } of runBoth(dir)) {
+      assert.equal(code, 1, out);
+      assert.deepEqual(paths.filter(path => !out.includes(path)), [], '所有反例必须在诊断中逐篇列出');
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('supersession: 说明与翻译旁挂无需声明，其他新增文件仍逐篇检查', () => {
+  const dir = makeRepo();
+  const root = '.agents/notes';
+  const guides = [
+    `${root}/README.md`, `${root}/使用说明.md`, `${root}/implemented/AGENTS.md`,
+    `${root}/implemented/CLAUDE.md`, `${root}/archived/AGENTS.md`,
+    `${root}/implemented/process/2026-01-01-old.zh.md`,
+    '决策/archived/process/2026-01-01-old.zh.md', '决策/implemented/CLAUDE.md'
+  ];
+  const checked = [
+    `${root}/implemented/README.md`, `${root}/implemented/process/AGENTS.md`,
+    `${root}/archived/CLAUDE.md`, '决策/implemented/process/2026-01-03-new.md'
+  ];
+  try {
+    stageNote(dir, CONFIG, JSON.stringify({ noteDirs: [root, './决策/'] }));
+    for (const path of guides) stageNote(dir, path, '目录说明或翻译');
+    const onlyGuides = run(dir);
+    assert.equal(onlyGuides.code, 0, onlyGuides.out);
+    assert.match(onlyGuides.out, /没有新增笔记/);
+
+    for (const path of checked) stageNote(dir, path, HEADER);
+    for (const { code, out } of runBoth(dir)) {
+      assert.equal(code, 1, out);
+      for (const path of checked) assert.ok(out.includes(path), out);
+      for (const path of guides) assert.ok(!out.includes(path), out);
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('supersession: 暂存和历史区间的目录配置不跟随工作区或当前 HEAD', () => {
+  const dir = makeRepo();
+  const commit = message => execFileSync('git', ['commit', '-q', '-m', message], { cwd: dir, windowsHide: true });
+  const standard = '.agents/notes/implemented/process/2026-02-01-default.md';
+  const custom = 'proposed/决策 文档/implemented/process/2026-02-02-custom.md';
+  const config = JSON.stringify({ noteDirs: ['./proposed/决策 文档/'] }); // 目录名不是笔记的生命周期。
+  try {
+    stageNote(dir, standard, HEADER);
+    writeFileSync(join(dir, CONFIG), config); // 未跟踪配置不能覆盖索引的默认根。
+    const stagedDefault = run(dir);
+    commit('default notes');
+
+    stageNote(dir, CONFIG, config);
+    stageNote(dir, custom, HEADER);
+    writeFileSync(join(dir, CONFIG), '{}'); // 暂存了自定义目录，磁盘改回默认。
+    const stagedCustom = run(dir);
+    commit('custom notes');
+
+    stageNote(dir, CONFIG, '{}');
+    commit('restore default');
+    writeFileSync(join(dir, CONFIG), '{'); // 工作区损坏不应污染历史检查。
+    for (const [path, { code, out }] of [
+      [standard, stagedDefault], [custom, stagedCustom],
+      [standard, run(dir, ['--range', 'HEAD~3..HEAD~2'])],
+      [custom, run(dir, ['--range', 'HEAD~2...HEAD~1'])]
+    ]) {
+      assert.equal(code, 1, `${path} 必须被拦下：${out}`);
+      assert.ok(out.includes(path), out);
+    }
+    const result = run(dir, ['--range', 'HEAD~2..HEAD']);
+    assert.equal(result.code, 0, result.out);
+    assert.match(result.out, /没有新增笔记/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('supersession: 快照配置损坏或目录无效即退出 2，不能被工作区修正或无新增笔记掩盖', () => {
+  const dir = makeRepo();
+  try {
+    for (const config of [
+      '{', 'null', '[]', '{"sourceDirs":1}', '{"noteDirs":"决策"}', '{"noteDirs":[null]}',
+      '{"noteDirs":[]}', '{"noteDirs":[" "]}', '{"noteDirs":["../outside"]}'
+    ]) {
+      stageNote(dir, CONFIG, config);
+      writeFileSync(join(dir, CONFIG), '{}');
+      for (const { code, out } of runBoth(dir)) {
+        assert.equal(code, 2, `${config}：${out}`);
+        assert.ok(out.includes(CONFIG), out);
+      }
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('supersession: 目录配置按原始 UTF-8 字节校验，暂存与区间均拒绝损坏编码', () => {
+  const dir = makeRepo();
+  const path = '决策/implemented/process/2026-01-02-new.md';
+  const valid = JSON.stringify({ noteDirs: ['决策', '合法\uFFFD'] });
+  try {
+    stageNote(dir, path, HEADER);
+    stageNote(dir, CONFIG, valid);
+    const control = run(dir);
+    assert.equal(control.code, 1, control.out);
+    assert.ok(control.out.includes(path), control.out);
+
+    // 只把“决策”换成 GBK 字节；其余 JSON 不变，工作区仍是合法 UTF-8。
+    const [prefix, suffix] = valid.split('决策');
+    stageNote(dir, CONFIG, Buffer.concat([
+      Buffer.from(prefix), Buffer.from([0xbe, 0xf6, 0xb2, 0xdf]), Buffer.from(suffix)
+    ]));
+    writeFileSync(join(dir, CONFIG), valid);
+    const results = runBoth(dir);
+    assert.deepEqual(results.map(r => r.code), [2, 2], results.map(r => r.out).join('\n'));
+    for (const { out } of results) {
+      assert.ok(out.includes(CONFIG), out);
+      assert.match(out, /UTF-8/i);
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('supersession: 配置名下有跟踪文件时不能把目录当作缺省配置', () => {
+  const dir = makeRepo();
+  try {
+    stageNote(dir, `${CONFIG}/nested`, '{}');
+    for (const { code, out } of runBoth(dir)) {
+      assert.equal(code, 2, out);
+      assert.match(out, /普通文件/);
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('supersession: 配置是符号链接时拒绝读取，即使工作区是合法 JSON 文件', () => {
+  const dir = makeRepo();
+  const git = (...args) => execFileSync('git', args, { cwd: dir, encoding: 'utf8', windowsHide: true });
+  try {
+    stageNote(dir, CONFIG, '{}');
+    // 只在临时索引设链接模式，不依赖平台创建符号链接的权限。
+    const oid = git('rev-parse', `:${CONFIG}`).trim();
+    git('update-index', '--cacheinfo', `120000,${oid},${CONFIG}`);
+    for (const { code, out } of runBoth(dir)) {
+      assert.equal(code, 2, out);
+      assert.match(out, /普通文件/);
     }
   } finally {
     rmSync(dir, { recursive: true, force: true });

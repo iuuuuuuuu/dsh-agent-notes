@@ -2,6 +2,8 @@
 
 Status: implemented
 
+> 范围更新：下文保留首次核查时的接线和取舍。[双通道宿主验收](2027-01-02-real-host-channels.md) 取代“不在 CI 中验证真实宿主”的结论；无宿主的本地主检查不变。
+
 > 同属**全流程核查**这条线，与
 > [2026-10-19-client-bundle-and-archive-paths-verified.md](./2026-10-19-client-bundle-and-archive-paths-verified.md)
 > 是同一批（那一篇查客户端与归档，本篇查发布流程与实机证据）。

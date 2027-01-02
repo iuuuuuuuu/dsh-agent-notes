@@ -15,9 +15,8 @@
  * 这道门禁原本只读 `verify.yml` 一个文件，且只做「本地 ⊆ CI」**单向包含**。
  * 于是有两类东西没人管，而它们恰好是**保护发布的那道门禁本身**：
  *
- * 1. `upstream-sync.yml` 完全不在判据里。它握 `contents: write`、
- *    `git push` 到 main、还 `git push origin <tag>`，是真正的发布动作。
- *    实测：把它那道「合并后必须通过才允许提交」整步删掉，
+ * 1. 旧 `upstream-sync.yml` 曾握写权限、推 main 及标签，却不在判据里。
+ *    实测把「合并后必须通过才允许提交」整步删掉，
  *    **整条 check 链仍然 exit 0** —— 那道门禁本身没有任何门禁在保护。
  * 2. `verify.yml` 自己的安全属性（能否在 PR 上触发、checkout 深度够不够、
  *    有没有断言「测试没写脏工作区」、权限是否被放宽）也没人问。
@@ -30,9 +29,8 @@
  * ### 1. 步骤覆盖（本地 ⊆ CI）
  *
  * 凡是判据只依赖「当前文件内容」的门禁，都必须出现在 CI 里。
- * 凡是判据依赖「本次变更范围」的（`notes:coverage` / `notes-supersession`）
- * 由 CI 用 `github.event.before..HEAD` 单独跑，**刻意不在本地链里用 `:last`**，
- * 所以它们算「已对齐」——通过下方的豁免表识别。
+ * 本地两道 `:last` 仅查最后一次提交；CI 按事件检查整个区间，缺少基点时
+ * 才退回最后一次提交。两条分支和 `npm test` 都必须在主验证中实际出现。
  *
  * 这比「CI 直接跑 npm run check」更严：后者一旦有人改了本地链却忘了同步 CI，
  * CI 仍然全绿；而本门禁会立刻红。
@@ -40,14 +38,9 @@
  * ### 2. 两种 workflow，两种覆盖口径
  *
  * - `verify.yml` 是**发布前的主验证**，必须跑齐本地链的每一步（`mode: 'all'`）。
- * - `upstream-sync.yml` 是**自动合并上游后直接发布**，刻意只跑 4 步
- *   （`mode: 'subset'`）。这是**有意的取舍，不是遗漏**，理由分两类：
- *   `doc:budget` / `docs:bilingual` / `release:check` 判的是**人写的文档与
- *   发版记账**，而这个 job 推的是上游内容、不改这些文件，跑它们纯属浪费；
- *   `notes:coverage` / `supersession` 判的是**本次提交的改动范围**，
- *   机器人那个 commit 由本 job 自己生成、不经人审。
- *   取舍成立，但**必须显式登记** —— 否则将来有人从那 4 步里删掉一道时，
- *   没有人知道少了东西（这正是本门禁最初要解决的那类事故）。
+ * - `upstream-sync.yml` 是**只读的受审候选**（`mode: 'subset'`）。它没有
+ *   新提交，用暂存快照及提交说明替代本地的两道 `:last`；同步和升版预览
+ *   都有各自的必需校验，不能用后者替代前者。
  *
  * ### 3. 安全属性（反向：CI 自身的必要属性不能被删）
  *
@@ -279,28 +272,87 @@ function cancelInProgressValues(yml) {
 }
 
 
-/**
- * 豁免：这些步骤在 CI 里有**独立**的实现（判据不同），不算缺失。
- *
- * 键是本地链里的步骤名，值说明 CI 用什么替代。
- */
+/* 替代不是豁免：同一个 run 里必须既有回退命令，也有检查整个 push / PR 的命令。 */
 const CI_ALTERNATIVES = {
-  'notes:coverage:last': 'CI 用 `--range "$github.event.before..HEAD"`（覆盖整个 push 的所有提交，更准）',
-  'notes:supersession:last': '同上，用 event.before 范围',
-  'npm test': 'CI 有独立的「行为测试」步骤，且前后各断言一次 vendored 未被改动'
+  'notes:coverage:last': [
+    'node tools/notes-coverage.mjs --range HEAD~1..HEAD',
+    'node tools/notes-coverage.mjs --range "$NOTES_COVERAGE_BASE..HEAD"'
+  ],
+  'notes:supersession:last': [
+    'node tools/notes-supersession.mjs --range HEAD~1..HEAD',
+    'node tools/notes-supersession.mjs --range "$NOTES_SUPERSESSION_BASE..HEAD"'
+  ]
 };
+
+/* 对同步 PR 验当前内容；原 :last 两道改验暂存区，不去验未变的 HEAD。 */
+const SYNC_GATES = [
+  'verify', 'notes:gate', 'npm test', 'gate:fault-injection',
+  'notes:coverage', 'notes:supersession', 'notices:check', 'release:check',
+  'md:links', 'doc:refs', 'corpus:floor', 'publish:layout', 'board:selectors', 'ci:align',
+  'docs:bilingual', 'docs:links', 'text:integrity', 'eol', 'syntax:check', 'doc:budget'
+];
+
+/**
+ * 只认本仓库的单 job、分步 run: | 形态。预览也跑 verify 与记账检查，
+ * 扫整个文件会让「删掉第一轮的校验」仍然通过。限定阶段、真实命令与顺序，
+ * 不接受 --if-present、|| true、set +e 或用 if: always() 绕过上一步失败。
+ */
+function syncCandidate(yml) {
+  const body = stripComments(yml).split('\n').map((l) => stripInlineComment(l).trimEnd())
+    .filter(Boolean).join('\n');
+  const [header, ...steps] = body.split(/(?=^      - )/m);
+  const start = steps.findIndex((step) => /^        id: sync$/m.test(step));
+  const [sync = '', install = '', prepare = '', gate = '', preview = '', upload = '', summary = ''] = steps.slice(start);
+  const commands = (step) => step.match(/^        run: \|\n((?:          .*(?:\n|$))+)/m)?.[1]
+    .trim().split(/\n +/u) ?? [];
+  const run = (step, expected) => commands(step).join('\n') === expected.join('\n');
+  const expectedGates = SYNC_GATES.map((name) => {
+    if (name === 'npm test') return name;
+    if (name === 'notes:coverage') return 'npm run notes:coverage -- --message-file "$RUNNER_TEMP/upstream-sync-candidate/COMMIT_EDITMSG"';
+    return `npm run ${name}`;
+  });
+  const files = ['sync.patch', 'COMMIT_EDITMSG', 'REVIEW.md', 'release-preview.patch'];
+  const paths = files.map((file) => '            ${{ runner.temp }}/upstream-sync-candidate/' + file);
+  /* 漂移判断前只能检出和配置 Node，额外步骤不能悄悄在无漂移时执行。 */
+  const ordered = start === 2 && steps.length === start + 7
+    && /^      - uses: actions\/checkout@/u.test(steps[0]) && /^      - uses: actions\/setup-node@/u.test(steps[1])
+    && /^jobs:\n  sync:\n    if: github\.ref == 'refs\/heads\/main'$/m.test(header)
+    && /^  schedule:$/m.test(header) && /^  workflow_dispatch:$/m.test(header)
+    && !yamlKeyEntries(yml).some(({ key }) => key === 'shell')
+    && !yamlKeyEntries(sync).some(({ key }) => key === 'if')
+    && steps.slice(start + 1).every((step) => {
+      const conditions = yamlKeyEntries(step).filter(({ key }) => key === 'if');
+      return conditions.length === 1 && conditions[0].value.trim() === "steps.sync.outputs.changed == 'true'";
+    })
+    && run(sync, [
+      'node tools/sync-upstream.mjs --auto',
+      'changes=$(git status --porcelain --untracked-files=all)',
+      'changed=false',
+      'if [ -n "$changes" ]; then changed=true; fi',
+      'echo "changed=$changed" >> "$GITHUB_OUTPUT"'
+    ])
+    && run(install, ['npm ci', 'npx --no-install playwright-core install --with-deps chromium'])
+    && run(prepare, ['npm run notices', 'node tools/prepare-upstream.mjs sync "$RUNNER_TEMP/upstream-sync-candidate"'])
+    && run(gate, expectedGates)
+    && run(preview, [
+      'node tools/prepare-upstream.mjs preview "$RUNNER_TEMP/upstream-sync-candidate"',
+      'npm run verify', 'npm run notices:check', 'npm run release:check',
+      `for file in ${files.join(' ')}; do test -s "$RUNNER_TEMP/upstream-sync-candidate/$file"; done`
+    ])
+    && steps.filter((step) => step.includes('actions/upload-artifact@')).length === 1
+    && /^        uses: actions\/upload-artifact@v\d+$/m.test(upload)
+    && /^          name: upstream-sync-candidate\n          if-no-files-found: error$/m.test(upload)
+    && upload.trimEnd().endsWith(['          path: |', ...paths].join('\n'))
+    && /^        run: cat "\$RUNNER_TEMP\/upstream-sync-candidate\/REVIEW\.md" >> "\$GITHUB_STEP_SUMMARY"$/m.test(summary);
+  return { gate, ordered };
+}
 
 /**
  * 每个 workflow 的覆盖口径。
  *
  * `mode: 'all'`    —— 必须跑齐本地链的每一步（verify.yml 是发布前的主验证）。
- * `mode: 'subset'` —— 必须跑齐 `required` 里列的那些步（upstream-sync.yml 是
- *                    自动合并上游后直接发布，刻意只跑内容与行为那几道）。
- *
- * ⚠️ **登记豁免不是免责，是给删除行为装上报警器。** 实测正是这里出过事：
- * `upstream-sync.yml` 里那道「合并后必须通过才允许提交」握 `contents: write`、
- * push 到 main 还 push tag，而它一度**没有任何门禁在保护** —— 删掉整步，
- * 整条 check 链仍然 exit 0。
+ * `mode: 'subset'` —— 只认该工作流显式登记的门禁，不继承 verify 的替代命令。
+ * 同步候选必须跑原四道硬门禁及内容、版本、归属和暂存笔记校验。
  *
  * @type {{file: string, mode: 'all'|'subset', required: string[], exempt: string[]}[]}
  */
@@ -314,32 +366,8 @@ const WORKFLOWS = [
   {
     file: 'upstream-sync.yml',
     mode: 'subset',
-    /* 这 4 步是「合并了上游、准备发布」之前的最后一道闸：内容自洽
-       （verify）、笔记格式（notes:gate）、行为（npm test）、门禁会红
-       （fault-injection）。任缺其一，自动合并就能把坏内容推到 main。 */
-    required: ['verify', 'notes:gate', 'npm test', 'gate:fault-injection'],
-    /* 下面这些**刻意不跑**，理由必须写清楚，否则将来没人敢动：
-       - notices:check / md:links：判上游 vendored 内容与第三方归属。上游内容
-         由 sync-upstream 自己按 ref 与哈希保证，归属声明只针对本仓库引入的依赖。
-       - docs:bilingual / docs:links / doc:budget / release:check：判**人写的**
-         文档与发版记账。这个 job 不改 README/CHANGELOG，跑它们只会因
-         「本来就超预算」误报。
-       - ci:align：判的是 verify.yml 的步骤完整性，与本 job 无关。
-       - text:integrity：判全仓文本，对上游原文无意义（上游原文可能含它自己的字符）。
-       - notes:coverage / supersession：判「本次提交范围」，机器人 commit 不经人审。 */
-    exempt: [
-      'notices:check',
-      'md:links',
-      'docs:bilingual',
-      'docs:links',
-      'text:integrity',
-      'release:check',
-      'ci:align',
-      'doc:budget',
-      'notes:coverage:last',
-      'notes:supersession:last'
-      /* ⚠️ 这里**刻意不含** `npm test`：它在这个 job 里就是 required 的一员。 */
-    ]
+    required: SYNC_GATES,
+    exempt: []
   }
 ];
 
@@ -382,26 +410,25 @@ const SAFETY = [
   },
   {
     file: 'upstream-sync.yml',
-    key: 'gates-before-publish',
-    desc: '必须存在那道「合并后必须通过才允许提交」的闸，且它排在 commit/push 之前'
-      + '（这个 job 有 contents: write、会 push main 与 tag —— 门禁在发布之后就没有意义了）',
-    test: (yml) => {
-      const body = stripComments(yml);
-      const gateAt = body.search(/npm run verify/);
-      const pushAt = body.search(/^\s*git (commit|push)/m);
-      return gateAt !== -1 && (pushAt === -1 || gateAt < pushAt);
-    }
+    key: 'gates-before-upload',
+    desc: '上游同步须在 main 上按漂移条件依次完成依赖、归属、同步候选门禁、升版预览核验，再上传并展示指南',
+    test: (yml) => syncCandidate(yml).ordered
   },
   {
     file: 'upstream-sync.yml',
-    key: 'pushes-are-gated',
-    desc: 'git push / git tag 必须处于「合并后必须通过才允许提交」那一步的 if 保护之下',
+    key: 'no-automatic-publish',
+    desc: '只生成候选，不得提交、推送、开 PR、打标签或发布',
+    test: (yml) => !/\b(?:git\s+(?:commit|push|tag)|npm\s+publish|gh\s+(?:release|pr\s+create))\b/u.test(stripComments(yml))
+  },
+  {
+    file: 'upstream-sync.yml',
+    key: 'read-only-permissions',
+    desc: '只允许工作流级的 contents: read，不接受附加权限或 job 覆盖',
     test: (yml) => {
-      const body = stripComments(yml);
-      /* 找「跑门禁」那一步，看它的 if 是否真的挂在 push 那一步上。
-         判据从简：门禁与 push 必须同处一个 job 且门禁在先（上面已查顺序），
-         这里再查两者都被 `if: steps.sync.outputs.changed` 这类条件约束。 */
-      return /\bif:[^\n]*changed/m.test(body) || !/^\s*git push/m.test(body);
+      const body = stripComments(yml).split('\n').map((line) => stripInlineComment(line).trimEnd())
+        .filter(Boolean).join('\n');
+      return /^permissions:\n  contents: read\n(?=\S)/m.test(body)
+        && yamlKeyEntries(yml).filter(({ key }) => key === 'permissions').length === 1;
     }
   },
   {
@@ -414,8 +441,7 @@ const SAFETY = [
   {
     file: 'upstream-sync.yml',
     key: 'no-continue-on-error',
-    desc: '任何一步都不得带 continue-on-error: true（同上；这个 workflow 有 '
-      + 'contents: write 且会 push main/tag，静默降级一道门禁的代价更大）',
+    desc: '不得把候选准备或校验失败降级成警告后仍上传补丁',
     test: (yml) => offendingContinueOnError(yml).length === 0
   },
   {
@@ -454,29 +480,30 @@ const SAFETY = [
   {
     file: 'upstream-sync.yml',
     key: 'has-concurrency',
-    desc: '必须声明 concurrency 块（两个同步任务同时 push main 会打架）',
+    desc: '必须声明 concurrency 块，避免重复的同步任务并发生成候选',
     test: (yml) => concurrencyBlock(yml) !== null
   },
   {
     file: 'upstream-sync.yml',
-    key: 'never-cancels-a-push',
-    desc: 'cancel-in-progress 必须为 false：这个 job 会 push main 与 push tag，'
-      + '中途取消会留下半推状态（tag 推了 main 没推、或反过来）',
+    key: 'never-cancels-a-candidate',
+    desc: 'cancel-in-progress 必须为 false，避免正在校验的候选被另一次同步取消',
     test: (yml) => {
-      const block = concurrencyBlock(yml);
-      if (block === null) return false;
-      return /cancel-in-progress:\s*false/.test(block);
+      const values = cancelInProgressValues(yml);
+      return concurrencyBlock(yml) !== null && values.length === 1 && values[0] === 'false';
     }
   },
   {
     file: 'upstream-sync.yml',
-    key: 'keeps-credentials-for-push',
-    desc: '发布 job 不得关掉 checkout 的凭据：它靠这份凭据 push main 与 push tag。'
-      + '上游 A 的只读 workflow 用 persist-credentials: false，照抄过来会让发布失败。',
+    key: 'no-persisted-credentials',
+    desc: '须完整检出触发时的 main，不覆盖来源或保留凭据，不得传入令牌、密钥或 secrets',
     test: (yml) => {
       const blocks = checkoutBlocks(yml);
-      if (blocks.length === 0) return false;
-      return blocks.every((block) => !/persist-credentials:\s*false/.test(block));
+      const entries = yamlKeyEntries(yml);
+      return blocks.length > 0 && blocks.every((block) =>
+        /^ +persist-credentials: false *$/m.test(block) && /^ +fetch-depth: 0 *$/m.test(block))
+        && entries.filter(({ key }) => key === 'persist-credentials').length === blocks.length
+        && !entries.some(({ key }) => ['ref', 'repository', 'token', 'ssh-key', 'ssh-passphrase'].includes(key))
+        && !/\b(?:secrets|github\.token|GITHUB_TOKEN)\b/iu.test(stripComments(yml));
     }
   }
 ];
@@ -506,7 +533,10 @@ function concurrencyBlock(yml) {
   if (flow !== undefined) return flow.replace(/^\s*concurrency:\s*/u, '').trim();
   const index = lines.findIndex((line) => /^\s*concurrency:\s*$/.test(line));
   if (index === -1) return null;
+  return indentedLines(lines, index).join('\n');
+}
 
+function indentedLines(lines, index) {
   const baseIndent = lines[index].length - lines[index].trimStart().length;
   const body = [];
   for (let i = index + 1; i < lines.length; i += 1) {
@@ -516,7 +546,18 @@ function concurrencyBlock(yml) {
     if (indent <= baseIndent) break;
     body.push(line);
   }
-  return body.join('\n');
+  return body;
+}
+
+/* 只取本仓库的 jobs.verify.steps；其他 job 也跑同名命令不能补齐主验证。 */
+function verifySteps(yml) {
+  let lines = stripComments(yml).split('\n').map((line) => stripInlineComment(line).trimEnd());
+  for (const key of ['jobs:', '  verify:', '    steps:']) {
+    const index = lines.indexOf(key);
+    if (index === -1) return '';
+    lines = indentedLines(lines, index);
+  }
+  return lines.join('\n');
 }
 
 /**
@@ -596,11 +637,12 @@ function stripComments(yml) {
  * 块标量的续行是**缩进更深**的行，据此收拢。
  *
  * @param {string} yml 原文。
- * @returns {{ scripts: string[], tests: number }} `scripts` 是 `npm run X` 的 X；
- *   `tests` 是裸 `npm test` 的出现次数。
+ * @returns {{ scripts: string[], tests: number, ranges: string[] }} `scripts` 是 `npm run X` 的 X；
+ *   `tests` 是裸 `npm test` 的出现次数，`ranges` 是区间命令完整的本地步骤名。
  */
 export function extractGateCommands(yml) {
   const scripts = new Set();
+  const ranges = new Set();
   let tests = 0;
   const lines = stripComments(yml).split('\n');
 
@@ -624,17 +666,20 @@ export function extractGateCommands(yml) {
         body.push(next);
       }
     }
-    const text = body.join('\n');
+    const commands = body.map((s) => stripInlineComment(s).trim());
+    for (const [step, required] of Object.entries(CI_ALTERNATIVES)) {
+      if (required.every((cmd) => commands.includes(cmd))) ranges.add(step);
+    }
+    const text = commands.join('\n');
     for (const m of text.matchAll(/npm run ([a-z][a-z0-9:_-]*)/g)) scripts.add(m[1]);
     /* 裸 `npm test`（不带 run）也算一道门禁，但要和 `npm run xxx` 分开算。
      *
      * ⚠️ 必须排除 `--if-present`：它的语义是「脚本不存在就跳过」，
-     * 等于**没有这道门禁**。而 upstream-sync 的 npm test 后面就是
-     * `git push main` + `git push tag` —— 测试不跑也能发布。
+     * 等于**没有这道门禁**，不能让未经测试的候选以「已验」名义交给维护者。
      *
      * 实测踩过：把 `npm test` 改成 `npm test --if-present`，
      * 本检查仍报「齐全」，exit 0。判据匹配了字面量，没匹配语义。 */
-    const testMatches = [...text.matchAll(/(?:^|[;&|\n]\s*|\s)npm test(?![\w-])((?:\s+[^\s;&|]+)*)/g)];
+    const testMatches = text.matchAll(/(?:^|&&)[ \t]*npm test((?:[ \t]+[^\s;&|]+)*)[ \t]*(?=&&|$)/gm);
     for (const m of testMatches) {
       const flags = m[1] ?? '';
       /* `--if-present` / `--if-present=true` / `-if-present` 都算「可跳过」。 */
@@ -642,7 +687,7 @@ export function extractGateCommands(yml) {
       tests += 1;
     }
   }
-  return { scripts: [...scripts], tests };
+  return { scripts: [...scripts], tests, ranges: [...ranges] };
 }
 
 /**
@@ -656,38 +701,27 @@ export function extractGateCommands(yml) {
  */
 export function verifyCiAlignment() {
   const pkg = JSON.parse(readFileSync(join(PACKAGE_ROOT, 'package.json'), 'utf8'));
-  const yml = readFileSync(join(WORKFLOW_DIR, 'verify.yml'), 'utf8');
+  const file = join(WORKFLOW_DIR, 'verify.yml');
+  const yml = existsSync(file) ? readFileSync(file, 'utf8') : '';
 
   const localSteps = pkg.scripts.check
     .split('&&')
     .map((s) => s.trim().replace(/^npm run /, ''))
-    .filter((s) => s !== '' && s !== 'npm test');
+    .filter(Boolean);
 
-  /* CI 里真正**执行**的 `npm run X`。
-   *
-   * 只认会被执行的 `run:` 内容 —— 不能扫全文。
-   * 故障注入实测：把某一步的 `run: npm run text:integrity` 换成一行
-   * **注释**（`# 文本完整性（这里本该有 npm run text:integrity）`）时，
-   * 扫全文的实现仍然判定「已覆盖」而全绿。那正是本门禁要抓的那类缺陷
-   * 自己漏掉了 —— 门禁能抓别人，抓不到自己。
-   *
-   * 所以判据是：`npm run X` 出现在某个 `run:` 的内容里，而不是出现在任何位置。
-   */
-  /* `run:` 里可能有多个命令：`npm run a && npm run b`。要全部抓到。
-   *
-   * 第一版用 `/^\s*run:.*?npm run (\w+)/` 之类：其中的 `(?:.*&&\s*)?`
-   * 是可选的而 `.*` 又能吃到行尾，于是总是只抓到**最后一个**命令，
-   * 前面的被漏掉 —— CI 里用 && 写法的门禁会被误报成「缺失」，
-   * 让人去改本来正确的 CI。改成「先取行、再在行内抓全部」。 */
-  const { scripts } = extractGateCommands(yml);
-  const ciHas = scripts;
+  const { scripts, tests, ranges } = extractGateCommands(verifySteps(yml));
+  /* 直接跑 :last 会漏掉同一 push 中更早的提交，不能当成区间命令。 */
+  const ciHas = scripts.filter((step) => !Object.hasOwn(CI_ALTERNATIVES, step));
+  ciHas.push(...ranges);
+  if (tests > 0) ciHas.push('npm test');
 
   const missing = [];
   for (const step of localSteps) {
     if (ciHas.includes(step)) continue;
-    const why = CI_ALTERNATIVES[step];
-    if (why !== undefined) continue;
-    missing.push({ step, why: 'CI 里找不到这一步，且没有已记录的等价替代' });
+    const why = Object.hasOwn(CI_ALTERNATIVES, step)
+      ? `verify 必须在同一步执行两种范围检查：${CI_ALTERNATIVES[step].join(' 和 ')}`
+      : 'verify job 里找不到这一步';
+    missing.push({ step, why });
   }
 
   /* CI 跑了但本地链没有的 —— 只报告，不判失败。
@@ -724,7 +758,7 @@ export function listWorkflowFiles() {
  * }} 结果。
  */
 export function verifyAll() {
-  const localSteps = verifyCiAlignment().steps;
+  const primary = verifyCiAlignment();
   const files = listWorkflowFiles();
 
   /* 没登记的 workflow：不猜它的口径，但要**说出来**。
@@ -750,35 +784,16 @@ export function verifyAll() {
       continue;
     }
     const found = readFileSync(file, 'utf8');
-    const { scripts, tests } = extractGateCommands(found);
-
-    /* mode 'all'   —— 本地链每一步都要在（CI_ALTERNATIVES 已登记的除外）。
-       mode 'subset' —— 只要 required 里的都在。
-
-       ⚠️ 两种口径的豁免来源**必须分开**，不能共用：
-       `CI_ALTERNATIVES['npm test']` 那条说的是「verify.yml 里 npm test 有独立
-       的、判据更强的步骤（前后各断言一次 vendored 未被改动）」，而
-       upstream-sync.yml 里就是一行裸 `npm test`，没有任何额外断言。
-       共用豁免表会让 subset 模式把 `npm test` 永久豁免掉 ——
-       故障注入实测：删掉那行 `npm test` 后整条链仍然 exit 0。
-       所以 subset 只认自己的 `spec.exempt`。 */
-    const have = new Set(scripts);
-    if (tests > 0) have.add('npm test');
-    const wanted = spec.mode === 'all' ? localSteps : spec.required;
-    const exempt = new Set(spec.mode === 'all'
-      ? [...spec.exempt, ...Object.keys(CI_ALTERNATIVES)]
-      : spec.exempt);
-
-    const wfMissing = [];
-    for (const step of wanted) {
-      if (have.has(step)) continue;
-      if (exempt.has(step)) continue;
-      wfMissing.push({
-        step,
-        why: spec.mode === 'all'
-          ? `${spec.file} 里找不到这一步，且没有已记录的等价替代`
-          : `${spec.file} 必须跑这一步才允许发布（它有 contents: write 且会 push main/tag）`
-      });
+    const wfMissing = spec.mode === 'all' ? primary.missing : [];
+    if (spec.mode === 'subset') {
+      /* 只认同步候选里的命令；既不继承主验证的替代命令，也不借用升版预览。 */
+      const { scripts, tests } = extractGateCommands(syncCandidate(found).gate);
+      const have = new Set(scripts);
+      if (tests > 0) have.add('npm test');
+      for (const step of spec.required) {
+        if (have.has(step) || spec.exempt.includes(step)) continue;
+        wfMissing.push({ step, why: `${spec.file} 的同步候选缺少这一步（升版预览的同名命令不算）` });
+      }
     }
     workflows.push({ file: spec.file, mode: spec.mode, missing: wfMissing });
 
@@ -788,12 +803,8 @@ export function verifyAll() {
     }
   }
 
-  const primary = verifyCiAlignment();
   return {
-    steps: primary.steps,
-    ciHas: primary.ciHas,
-    missing: primary.missing,
-    extra: primary.extra,
+    ...primary,
     workflows,
     unsafe,
     unknown,
@@ -904,9 +915,9 @@ export function verifyReadOnlyChain() {
 
 function main() {
   const result = verifyAll();
-  const enforced = result.steps.filter((s) => CI_ALTERNATIVES[s] === undefined);
+  const enforced = result.steps.filter((s) => !Object.hasOwn(CI_ALTERNATIVES, s));
 
-  const wfMissing = result.workflows.flatMap((w) =>
+  const wfMissing = result.workflows.filter((w) => w.mode === 'subset').flatMap((w) =>
     w.missing.map((m) => ({ ...m, file: w.file })));
   /* 未登记的 workflow 只**报出来**，不判失败。
      判失败的理由不成立：新增一个纯发布/纯通知型 workflow（比如只发 release 通知）
@@ -935,7 +946,7 @@ function main() {
   if (result.missing.length > 0) {
     console.error(`门禁未对齐：${result.missing.length} 道本地门禁没有在 CI 里执行`);
     for (const { step, why } of result.missing) {
-      console.error(`  ✖ ${step}`);
+      console.error(`  ✖ verify.yml：${step}`);
       console.error(`      ${why}`);
     }
     console.error('');
@@ -944,7 +955,7 @@ function main() {
     console.error('');
     console.error('  修：把该步骤加进 .github/workflows/verify.yml 的 verify job。');
     console.error('      若 CI 用的是更强的判据（如用 event.before 覆盖整个 push），');
-    console.error('      请在 tools/ci-alignment.mjs 的 CI_ALTERNATIVES 里登记理由。');
+    console.error('      请在 tools/ci-alignment.mjs 的 CI_ALTERNATIVES 里登记实际命令。');
   }
 
   if (wfMissing.length > 0) {

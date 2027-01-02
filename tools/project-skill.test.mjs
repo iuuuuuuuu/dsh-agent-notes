@@ -7,7 +7,8 @@
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import fs, { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 
@@ -19,6 +20,7 @@ import {
   syncProjectSkillCopy,
   projectUsesNotes
 } from '../lib/project-skill.js';
+import { GATES, runGate } from '../lib/notes.js';
 import { POLICY_MARKERS, buildPolicyText } from '../lib/policy.js';
 import { patchVendoredScript } from '../lib/vendored-patch.js';
 
@@ -33,11 +35,12 @@ function makeProject() {
      这类「本机能过」的缺陷最难查，所以显式补上。 */
   mkdirSync(dirname(target), { recursive: true });
   cpSync(BUNDLED_SKILL_DIR, target, { recursive: true });
-  const format = 'verify-agent-note-format.ts';
-  const path = join(target, 'scripts', format);
-  const patch = patchVendoredScript(format, readFileSync(path, 'utf8'));
-  assert.deepEqual(patch.missed, []);
-  writeFileSync(path, patch.code);
+  for (const name of [GATES.tree, GATES.format]) {
+    const path = join(target, 'scripts', name);
+    const patch = patchVendoredScript(name, readFileSync(path, 'utf8'));
+    assert.deepEqual(patch.missed, []);
+    writeFileSync(path, patch.code);
+  }
   return { dir, target };
 }
 
@@ -166,6 +169,215 @@ test('project-skill: 原始格式脚本需要补丁，不把本地正文、模�
     assert.match(buildDriftHint(after), /保留/);
     assert.deepEqual(syncProjectSkillCopy(dir).written, [], '仅有本地分叉时不写');
   } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('project-skill: 写到一半超出配额，不截断旧脚本、不把残片保护成分叉', t => {
+  const { dir, target } = makeProject();
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const rel = `scripts/${GATES.format}`;
+  const file = join(target, rel);
+  const patched = readFileSync(file);
+  const original = readFileSync(join(BUNDLED_SKILL_DIR, rel));
+  writeFileSync(file, original);
+  fs.chmodSync(file, 0o751);
+  const mode = fs.statSync(file).mode & 0o777;
+  const before = fs.readdirSync(dir, { recursive: true }).sort();
+  // 真写部分字节后报错，不依赖执行机器的磁盘余量、umask 或进程配额。
+  const fault = t.mock.method(fs, 'writeFileSync', (path, bytes, options) => {
+    if (!patched.equals(bytes)) return writeFileSync(path, bytes, options);
+    writeFileSync(path, bytes.subarray(0, 1024), options);
+    throw Object.assign(new Error('EFBIG'), { code: 'EFBIG' });
+  });
+  assert.throws(() => syncProjectSkillCopy(dir), { code: 'EFBIG' });
+  fault.mock.restore();
+  assert.ok(readFileSync(file).equals(original));
+  assert.equal(fs.statSync(file).mode & 0o777, mode);
+  assert.deepEqual(fs.readdirSync(dir, { recursive: true }).sort(), before);
+  assert.deepEqual(syncProjectSkillCopy(dir).written, [rel]);
+  assert.ok(readFileSync(file).equals(patched));
+  assert.equal(fs.statSync(file).mode & 0o777, mode);
+  assert.deepEqual(fs.readdirSync(dir, { recursive: true }).sort(), before);
+});
+
+test('project-skill: 末项提交失败还原旧脚本，撤回新增文件和目录，保留分叉', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'an-partial-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const skill = join(dir, '.agents', 'skills', 'write-notes-like-deepseek');
+  const scripts = join(skill, 'scripts');
+  mkdirSync(scripts, { recursive: true });
+  const script = join(scripts, GATES.format);
+  const original = readFileSync(join(BUNDLED_SKILL_DIR, 'scripts', GATES.format));
+  writeFileSync(script, original);
+  const fork = join(scripts, GATES.tree);
+  writeFileSync(fork, '本地校验');
+  const before = fs.readdirSync(dir, { recursive: true }).sort();
+  const preview = syncProjectSkillCopy(dir, { dryRun: true });
+  const last = join(skill, preview.written.at(-1));
+  const link = fs.linkSync;
+  const fault = t.mock.method(fs, 'linkSync', (from, to) => {
+    if (to !== last) return link(from, to);
+    assert.ok(existsSync(join(skill, 'SKILL.md')));
+    assert.match(readFileSync(script, 'utf8'), /blankInlineCode/);
+    throw Object.assign(new Error('EACCES'), { code: 'EACCES' });
+  });
+  assert.throws(() => syncProjectSkillCopy(dir), { code: 'EACCES' });
+  fault.mock.restore();
+  assert.deepEqual(fs.readdirSync(dir, { recursive: true }).sort(), before);
+  assert.ok(readFileSync(script).equals(original));
+  assert.equal(readFileSync(fork, 'utf8'), '本地校验');
+  assert.equal(projectUsesNotes(dir), false);
+  assert.deepEqual(syncProjectSkillCopy(dir), preview);
+  assert.equal(projectUsesNotes(dir), true);
+  assert.equal(readFileSync(fork, 'utf8'), '本地校验');
+  assert.deepEqual(syncProjectSkillCopy(dir).written, []);
+});
+
+test('project-skill: 只升级原版树脚本，保留换行和一字节分叉，项目直跑仍能拦住断链', t => {
+  const { dir, target } = makeProject();
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const rel = `scripts/${GATES.tree}`;
+  const script = join(target, rel);
+  const original = readFileSync(join(BUNDLED_SKILL_DIR, rel), 'utf8');
+  const desired = readFileSync(script, 'utf8');
+  writeExistingNote(dir);
+  const notesRoot = join(dir, '.agents', 'notes');
+  const folder = join(notesRoot, 'implemented', 'bug-fix');
+  const note = readFileSync(join(folder, '2026-11-19-existing.md'), 'utf8');
+  for (const name of ['entry 2.md', 'route(v2).md']) writeFileSync(join(folder, `2026-11-19-${name}`), note);
+  const targets = ['existing.md?lang=zh#decision', 'entry%202.md', 'route(v2).md'];
+  const direct = date => {
+    const links = targets.map(name => `[关联](${date}-${name})`).join('\n');
+    writeFileSync(join(folder, '2026-11-20-links.md'), note + links);
+    return spawnSync(process.execPath, [script], { cwd: dir, encoding: 'utf8', windowsHide: true,
+      env: { ...process.env, AGENT_NOTE_ROOT: notesRoot } });
+  };
+
+  for (const eol of ['\n', '\r\n']) {
+    const raw = original.replace(/\r?\n/g, eol);
+    writeFileSync(script, raw);
+    const preview = syncProjectSkillCopy(dir, { dryRun: true });
+    assert.deepEqual(preview.written, [rel]);
+    assert.deepEqual(preview.protected, []);
+    assert.equal(readFileSync(script, 'utf8'), raw, '预览不改原文');
+    assert.deepEqual(syncProjectSkillCopy(dir), preview);
+    assert.equal(readFileSync(script, 'utf8'), desired.replace(/\r?\n/g, eol));
+    assert.deepEqual(syncProjectSkillCopy(dir).written, []);
+    assert.equal(inspectProjectSkillCopy(dir).behind, false);
+
+    const good = direct('2026-11-19');
+    assert.equal(good.status, 0, good.stderr);
+    assert.match(good.stdout, /ok: 4 note\(s\)/);
+    const bad = direct('2026-11-18');
+    assert.equal(bad.status, 1, bad.stderr);
+    for (const name of targets) {
+      assert.ok(bad.stderr.includes(`-> "2026-11-18-${name}" target file does not exist`), bad.stderr);
+    }
+  }
+  const mixed = original.replaceAll('\r\n', '\n').replace('\n', '\r\n');
+  for (const fork of [original + ' ', desired + ' ', mixed]) {
+    writeFileSync(script, fork);
+    const skipped = syncProjectSkillCopy(dir);
+    assert.deepEqual(skipped.written, []);
+    assert.deepEqual(skipped.protected, [rel]);
+    assert.equal(readFileSync(script, 'utf8'), fork);
+  }
+});
+
+test('project-skill: 只升级完整的上一版围栏蒙版，保留换行与本地分叉', async t => {
+  const { dir, target } = makeProject();
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const rel = `scripts/${GATES.format}`;
+  const script = join(target, rel);
+  const original = readFileSync(join(BUNDLED_SKILL_DIR, rel), 'utf8');
+  const desired = readFileSync(script, 'utf8');
+  // 上一版保留上游的围栏状态机，仅插入辅助函数和行内代码蒙版。
+  const fence = /^function maskSource\([\s\S]*?(?=^    if \(inFence\) continue;)/m;
+  const previous = desired.replace(fence, original.match(fence)[0]);
+  const notesRoot = join(dir, '.agents', 'notes');
+  writeExistingNote(dir);
+  const file = join(notesRoot, 'implemented', 'bug-fix', '2026-11-19-existing.md');
+  const note = readFileSync(file, 'utf8');
+  const valid = note.replace('## Problem', '## Problem\n\n~~~md\n## Plan\n~~~');
+  const invalid = note.replace('## Alternatives considered', '~~~md\n## Alternatives considered\n~~~');
+  const direct = () => spawnSync(process.execPath, [script], { cwd: dir, encoding: 'utf8',
+    env: { ...process.env, AGENT_NOTE_ROOT: notesRoot }, windowsHide: true });
+  const prior = process.env.AGENT_NOTE_SCRIPTS_DIR;
+  process.env.AGENT_NOTE_SCRIPTS_DIR = dirname(script);
+  t.after(() => {
+    if (prior === undefined) delete process.env.AGENT_NOTE_SCRIPTS_DIR;
+    else process.env.AGENT_NOTE_SCRIPTS_DIR = prior;
+  });
+  for (const eol of ['\n', '\r\n']) {
+    const older = previous.replace(/\r?\n/g, eol);
+    writeFileSync(script, older);
+    const preview = syncProjectSkillCopy(dir, { dryRun: true });
+    assert.deepEqual(preview.written, [rel]);
+    assert.deepEqual(preview.protected, []);
+    writeFileSync(file, valid);
+    const checked = await runGate('format', { cwd: dir, notesRoot });
+    assert.equal(checked.script, script);
+    assert.equal(checked.exitCode, 0, checked.reason ?? checked.stderr);
+    assert.equal(readFileSync(script, 'utf8'), older, '执行期只能修改临时副本');
+    assert.deepEqual(syncProjectSkillCopy(dir), preview);
+    assert.equal(readFileSync(script, 'utf8'), desired.replace(/\r?\n/g, eol));
+    assert.equal(inspectProjectSkillCopy(dir).behind, false);
+    const good = direct();
+    assert.equal(good.status, 0, good.stderr);
+    assert.match(good.stdout, /ok: 1 note\(s\)/);
+    writeFileSync(file, invalid);
+    const bad = direct();
+    assert.equal(bad.status, 1);
+    assert.match(bad.stderr, /missing ## Alternatives considered/);
+  }
+  const mixed = previous.replaceAll('\r\n', '\n').replace('\n', '\r\n');
+  for (const fork of [previous + '// 项目定制\n', mixed]) {
+    writeFileSync(script, fork);
+    const skipped = syncProjectSkillCopy(dir);
+    assert.deepEqual(skipped.written, []);
+    assert.deepEqual(skipped.protected, [rel]);
+    assert.equal(readFileSync(script, 'utf8'), fork);
+  }
+});
+
+test('格式门禁：单锚点漂移时不启动脚本，项目同步的完整补丁可正常执行', async () => {
+  const { dir, target } = makeProject();
+  const previous = process.env.AGENT_NOTE_SCRIPTS_DIR;
+  try {
+    writeExistingNote(dir);
+    const scripts = join(target, 'scripts');
+    const script = join(scripts, GATES.format);
+    const raw = readFileSync(join(BUNDLED_SKILL_DIR, 'scripts', GATES.format), 'utf8');
+    const shifted = raw.replace('): MaskedSource {', '): MaskedSource\n{');
+    assert.notEqual(shifted, raw);
+    process.env.AGENT_NOTE_SCRIPTS_DIR = scripts;
+    const run = () => runGate('format', { cwd: dir, notesRoot: join(dir, '.agents', 'notes') });
+
+    // 活动代码已漂移，块注释里留下的原实现和完整修正都不能当成可执行证据。
+    const mask = /^    if \(inFence\) continue;[\s\S]*?^    const closeIdx = .*;$/m;
+    const active = raw.match(mask)[0].replace('const openIdx =', 'const openIdx  =');
+    const commented = text => text.replace(mask, `/*\n$&\n*/\n${active}`);
+    for (const source of [shifted, commented(readFileSync(script, 'utf8')), commented(raw)]) {
+      writeFileSync(script, `console.log("started");\n${source}`);
+      const failed = await run();
+      assert.equal(failed.script, script);
+      assert.equal(failed.stdout, '', '不能执行半套补丁或回退到原脚本');
+      assert.equal(failed.passed, false);
+      assert.equal(failed.exitCode, null);
+      assert.match(failed.reason, /补丁未命中.*升级插件/);
+    }
+
+    writeFileSync(script, raw);
+    assert.deepEqual(syncProjectSkillCopy(dir).written, [`scripts/${GATES.format}`]);
+    const ok = await run();
+    assert.equal(ok.script, script);
+    assert.equal(ok.passed, true, ok.reason ?? ok.stderr);
+    assert.equal(ok.exitCode, 0);
+    assert.match(ok.stdout, /ok: 1 note\(s\)/);
+  } finally {
+    if (previous === undefined) delete process.env.AGENT_NOTE_SCRIPTS_DIR;
+    else process.env.AGENT_NOTE_SCRIPTS_DIR = previous;
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test('project-skill: 旧名只剩部分门禁时也原地补齐，不另建目录', () => {

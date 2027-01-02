@@ -4,28 +4,29 @@ import { once } from 'node:events';
 import { createServer } from 'node:http';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { registerBoardRoutes } from '../lib/board-route.js';
 import { MARKDOWN_TABLE_PATCH_ID } from '../lib/board-markdown.js';
 import { mountHarness } from './harness.mjs';
 
+const NOTE_ID = 'implemented/bug-fix/2026-11-19-existing.md';
+
 function writeNote(root) {
-  const dir = join(root, 'implemented', 'bug-fix');
-  mkdirSync(dir, { recursive: true });
-  const file = join(dir, '2026-11-19-existing.md');
+  const file = join(root, NOTE_ID);
+  mkdirSync(dirname(file), { recursive: true });
   writeFileSync(file, '# Agent Note: 已有笔记\n\nStatus: implemented\n\n## Problem\n旧项目只保留脚本。\n');
   return file;
 }
 
-async function listen(t, dir, config = {}) {
+async function listen(t, dir, config = {}, workingDirectory) {
   const sessions = new Map([
     ['notes-session', { header: { cwd: join(dir, 'notes-project') } }],
     ['plain-session', { header: { cwd: join(dir, 'plain-project') } }]
   ]);
   for (const session of sessions.values()) mkdirSync(session.header.cwd, { recursive: true });
   const { registered } = mountHarness({
-    stateFile: join(dir, 'state.json'), sessions, withWebServer: true,
+    stateFile: join(dir, 'state.json'), sessions, workingDirectory, withWebServer: true,
     config: { ...config, injectPolicy: false }
   });
   assert.equal(registered.routes.length, 1, '必须走 apply 挂出的路由，不另造判据');
@@ -90,6 +91,55 @@ test('status: 会话已加载但工作树已删除，拒绝使用客户端可读
   }
 });
 
+for (const custom of [false, true]) {
+  test(`失效的子目录不借用${custom ? '显式配置根' : '父仓库'}：已加载、未加载和仅带 cwd 的请求一致`, async t => {
+    const dir = mkdtempSync(join(tmpdir(), 'an-nested-status-'));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    mkdirSync(join(dir, '.git'));
+    const nested = join(dir, '项目 子目录');
+    mkdirSync(nested);
+    const root = custom ? join(dir, 'custom') : join(dir, '.agents', 'notes');
+    writeNote(root);
+    let current = nested;
+    const call = await listen(t, dir, custom ? { notesRoot: root } : {}, {
+      get: () => current,
+      host: session => session.header.cwd === join(dir, 'plain-project') ? { id: 'remote', cwd: current } : undefined
+    });
+    const client = 'cwd=' + encodeURIComponent(nested);
+    const queries = ['?session=notes-session&cwd=' + encodeURIComponent(dir), '?session=loading&' + client, '?' + client];
+    for (const query of queries) {
+      assert.equal((await call('status' + query)).available, true);
+      assert.equal((await call('board' + query)).total, 1);
+      assert.equal((await call('data' + query)).notes[0].sourceRoot, root);
+      assert.equal((await call('note' + query + '&path=' + NOTE_ID)).root, root);
+      assert.match(await call('ui' + query), /已有笔记/);
+    }
+    const expectUnavailable = async (query, reason, hint) => {
+      assert.equal((await call('status' + query)).available, false);
+      const ui = await call('ui' + query, 409);
+      assert.ok(ui.includes(reason));
+      assert.match(ui, hint);
+      assert.doesNotMatch(ui, /正在等待会话加载|已有笔记/);
+      assert.ok(!ui.includes(dir));
+      for (const endpoint of ['board', 'data', 'note']) {
+        const error = await call(endpoint + query + '&path=' + NOTE_ID, 409);
+        assert.equal(error.reason, reason);
+        assert.match(error.hint, hint);
+        assert.ok(!Object.values(error).join(' ').includes(dir));
+      }
+    };
+    await expectUnavailable('?session=plain-session&' + client, 'REMOTE_SESSION_CWD', /远程主机/);
+    rmSync(nested, { recursive: true });
+    for (const query of queries) await expectUnavailable(query, 'NO_NOTES_ROOT', /工作目录已失效/);
+    current = dir;
+    const moved = '?session=notes-session&' + client;
+    assert.equal((await call('status' + moved)).available, true, '本地会话已移动，不受失效的客户端目录影响');
+    assert.equal((await call('data' + moved)).notes[0].sourceRoot, root);
+    writeFileSync(nested, '同名文件也不能当作工作目录');
+    await expectUnavailable('?session=loading&' + client, 'NO_NOTES_ROOT', /工作目录已失效/);
+  });
+}
+
 test('status: 配置覆盖的笔记根与 board 一致，不因默认目录空而隐藏', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'an-custom-status-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
@@ -100,6 +150,29 @@ test('status: 配置覆盖的笔记根与 board 一致，不因默认目录空�
   assert.equal((await call('status?session=notes-session')).available, true);
   assert.equal((await call('board?session=notes-session')).total, 1);
   assert.equal((await call('data?session=notes-session')).notes[0].customRoot, true);
+});
+
+test('status: 相对笔记根只展示当前工作树的自定义目录', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'an-relative-status-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const repo = join(dir, 'notes-project');
+  const notesRoot = 'docs/decisions';
+  let cwd = join(repo, 'src');
+  mkdirSync(cwd, { recursive: true });
+  mkdirSync(join(repo, '.git'));
+  writeNote(join(repo, '.agents', 'notes'));
+  const call = await listen(t, dir, { notesRoot }, { get: () => cwd });
+  const query = '?session=notes-session';
+  assert.equal((await call('status' + query)).available, false);
+  writeNote(join(repo, notesRoot));
+  assert.equal((await call('status' + query)).available, true);
+  assert.equal((await call('board' + query)).total, 1);
+  const { notes } = await call('data' + query);
+  assert.equal(notes[0].sourceRoot, join(repo, notesRoot));
+  assert.equal(notes[0].customRoot, true);
+  cwd = join(dir, 'plain-project');
+  assert.equal((await call('status' + query)).available, false);
+  assert.deepEqual((await call('data' + query)).notes, []);
 });
 
 test('status: 指向另一仓库标准同名目录的显式覆盖仍是自定义根', async t => {
@@ -143,6 +216,51 @@ test('data: 首屏基线、条件应答、旧客户端及正文非展示段落�
   assert.notEqual(empty.revision, update.revision);
   assert.deepEqual(empty.notes, []);
   assert.deepEqual(await call(url + '&revision=' + empty.revision), { revision: empty.revision, unchanged: true });
+});
+
+test('真实扫描失败不发布空指纹、撤销标签或泄露路径；恢复和删除仍能同步', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'an-scan-error-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const call = await listen(t, dir);
+  const root = join(dir, 'notes-project', '.agents', 'notes');
+  const query = '?session=notes-session';
+  const empty = await call('data' + query);
+  assert.deepEqual(empty.notes, []);
+  const file = writeNote(root);
+  const initial = await call('data' + query);
+  const conditional = 'data' + query + '&revision=' + initial.revision;
+  assert.equal((await call('status' + query)).available, true);
+  assert.notEqual(initial.revision, empty.revision);
+
+  // 根变为普通文件会让 readdir 实际失败，提升权限也不能把它读成目录。
+  rmSync(root, { recursive: true });
+  writeFileSync(root, '不是笔记目录');
+  for (const path of [conditional, 'data' + query + '&revision=' + empty.revision,
+    'board' + query, 'note' + query + '&path=' + NOTE_ID, 'status' + query]) {
+    const error = await call(path, 500);
+    assert.equal(error.reason, 'BOARD_READ_FAILED');
+    for (const key of ['available', 'revision', 'unchanged', 'notes', 'body']) assert.ok(!(key in error));
+    const message = Object.values(error).join(' ');
+    assert.ok(!message.includes(dir));
+    assert.doesNotMatch(message, /ENOTDIR|scandir|\bstat\b/);
+  }
+  const ui = await call('ui' + query, 500);
+  assert.match(ui, /BOARD_READ_FAILED/);
+  assert.match(ui, /重试/);
+  assert.ok(!ui.includes(dir));
+
+  rmSync(root);
+  writeNote(root);
+  assert.equal((await call('status' + query)).available, true);
+  assert.deepEqual(await call(conditional), { revision: initial.revision, unchanged: true });
+  rmSync(file);
+  assert.equal((await call('status' + query)).available, false);
+  assert.equal((await call('board' + query)).exists, true);
+  assert.deepEqual(await call(conditional), empty);
+  assert.equal((await call('note' + query + '&path=' + NOTE_ID, 404)).error, 'note not found');
+  rmSync(root, { recursive: true });
+  assert.equal((await call('board' + query)).exists, false);
+  assert.deepEqual(await call(conditional), empty);
 });
 
 test('显式拒绝的会话不使用客户端本地 cwd，未加载会话仍可兜底', async t => {

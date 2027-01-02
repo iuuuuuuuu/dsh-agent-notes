@@ -19,14 +19,51 @@ This plugin makes the rules **hard to walk around**: same repository as the code
 
 ## Install
 
-In DSH plugin management, add this repository as a local directory or use the GitHub source:
+DSH may activate a new installation immediately. By default, the plugin checks online at load time
+and can write changes to `skills/agent-notes/`. **A local `link:` points at your checkout, so the updater
+can modify source files there.** To prevent even the first automatic check, set the override below before adding the plugin.
+
+### Optional: turn off automatic skill updates
+
+The plugin has no configuration form. Back up the current profile’s `cordis.patch.yml` (locate the profile
+with `DSH_PROFILE_DIR` in a DSH-launched shell). Override the plugin row by `id`, without `insert`.
+Do not edit the file in the plugin package. This is one list entry. If the list is empty, replace `[]`
+with this example; otherwise keep the other entries:
+
+```yaml
+- id: agent-notes
+  config:
+    autoUpdate: false
+```
+
+If an override already exists, edit it and restate all keys you need: `config` is replaced as a whole,
+not deep-merged. DSH may warn that the row is missing until the bundle is enabled. Verify afterwards;
+overrides in `DSH_HOME` and command-line `--patch` overlays take precedence.
+
+### Add and verify
+
+**Local directory**: before adding it, run this with Node.js ≥ 22.19 and npm in the plugin checkout root,
+not the target project or DSH profile:
+
+```sh
+npm ci --omit=dev
+```
+
+For development or tests, use `npm ci` instead. Both rebuild `node_modules`. DSH uses the linked directory’s
+own dependencies. Select the directory in **Plugins → Add plugin**, or skip local setup and use the **GitHub source**:
 
 ```
 github:iuuuuuuuu/dsh-agent-notes
 ```
 
-Check that `@iuuuuuuuu/agent-notes` is enabled. After any restart requested by the host,
-run `/agent-notes status` to verify registration and the target repository. No manual profile edit is needed.
+1. Confirm that bundle `@iuuuuuuuu/agent-notes` and plugin row `agent-notes` are enabled. With hot reload, wait
+   for the configuration to take effect. Restart the host if hot reload is unavailable or DSH requests it.
+2. Start a new session in a local project with non-archived notes. Run `/agent-notes status` to check the notes root.
+   If you opted out, look for `内置技能自动更新：关` or check for `autoUpdate: false` in `agent_notes_status`.
+3. **Status alone does not exercise query dependencies.** In a session with notes enabled, ask the agent to
+   call `agent_notes_search` for a known note. In this plugin’s source checkout, `{"query":"note-knowledge"}` should return
+   `ok: true` with `2026-12-31-note-knowledge.md` in `items`. Pass that entry’s `id` and `section: "decision"`
+   to `agent_notes_read` and check the decision text.
 
 ## Usage
 
@@ -47,6 +84,8 @@ of guidance elsewhere. Use `always` or `off` to force or disable it. When mode i
 `enabled: true/false` maps to always/off. Session `on/off` overrides global settings, which override
 plugin config. `reset` restores inheritance; `reset --global` restores config. Use `/agent-notes help`
 for commands. There is no composer button.
+A failed write does not change the session override. The global view shows the current saved value,
+not each intermediate result of concurrent commands.
 
 ```
 /agent-notes off --global
@@ -61,7 +100,11 @@ for a first note while visible, pauses in the background and retries timed-out r
 
 ### Notes board: sources and refresh
 
-Conversation and sidebar tabs use the bundled UI. Search, filters and in-text links open notes.
+The conversation and sidebar tabs use the built-in board. Search, filter or follow a link to open a note.
+Plain inline links support queries, percent encoding and one level of paired parentheses in filenames.
+For spaces, use `%20` instead of enclosing the path in angle brackets.
+Links to `.zh.md` translations open the main note; translations have no separate card.
+Resetting the directory clears the global search but preserves the local pitfalls filter.
 For identical paths, the current worktree wins. The drawer lists sources, distinguishing copies
 from different contents. Code comments can be copied only for the default root of the current
 worktree. An empty project never restores a browser directory or loads sample notes.
@@ -77,7 +120,7 @@ The `agent-notes` skill loads on demand. `agent_notes_gate` runs real checks and
 reports state. Five read-only tools are scoped to active local projects in automatic or explicit on mode:
 
 - `agent_notes_search` matches space-separated `query` terms and optional `lifecycle` and `cls` filters. Archives are opt-in.
-- `agent_notes_read` takes an `id` from the results and an optional `section`, such as `decision`.
+- `agent_notes_read` takes an `id` from the results and an optional `section`, such as `decision`. Each page loads only that note. Section reads preserve first-line indentation.
 - `agent_notes_related` ranks repository-relative `files` by full path before topic words.
 - `agent_notes_assess` takes a `query` and `files`, suggests create, update, reference or skip, and lists up to three candidates. Workers send evidence to the lead for a single ownership decision.
 - `agent_notes_health` flags potential duplicates, proposals at least 90 days old, missing sources, empty templates, supersession and conflict wording for human review only.
@@ -85,6 +128,9 @@ reports state. Five read-only tools are scoped to active local projects in autom
 Use `offset` and `limit` to page by item or by character. Related and assess use staged, unstaged and
 untracked Git paths when `files` is omitted. Outside Git or beyond 128 paths, supply explicit batches.
 These tools never write, archive or change gate outcomes.
+
+Prose can cite paths such as `src/入口.ts` and `lib/core.ts` side by side. Use inline code or a
+Markdown link if a path contains spaces or its boundaries are ambiguous.
 
 Successful source reads can trigger history hints for exact paths, prioritizing rejected options,
 supersession and compatibility. At most three hints per live session go through the host inbox with
@@ -98,17 +144,17 @@ Gates and counts cover the active checkout; the board can merge other worktrees.
 references use full note identities. `agent_notes_gate` accepts an explicit `cwd`. A missing directory
 never selects the host process directory, and remote sessions do not run on the local host.
 
+`notesRoot` takes precedence over `AGENT_NOTE_ROOT`. Relative paths use the project root, or the selected
+directory outside Git. An override limits the board to that root. Existing notes are not moved automatically.
+Use an absolute path to share a directory across projects.
+For standalone projects, update `tools/verify-notes.mjs` too. The new entry point resolves relative
+paths against the project even when `DSH_AGENT_NOTES_LIB` selects an older library.
+
 ### The target repository need not be a Node project
 
-The gates work on a repository of **any stack**: notes are Markdown, and the
-checks look only at directories, filenames, required sections, and seals — never
-at the language. Scripts run under the plugin's own `node` (`process.execPath`),
-**never by looking up `node` / `npm` on PATH**, so a machine without Node can
-still verify.
-
-Boundary: the `.agents/skills/agent-notes/scripts/*.ts` copy inside your
-repository is for that repository's own CI and still needs Node in that
-environment; this plugin **installs nothing into your repository**.
+Notes are Markdown. Plugin gates run under the host runtime (`process.execPath`), without installing
+dependencies in the target project or looking up Node on `PATH`. The local install steps above apply
+only to the **linked plugin checkout**. A project running `scripts/*.ts` directly in its own CI still needs Node.
 
 ### Zero notes is not a pass
 
@@ -154,9 +200,17 @@ npm run notes:supersession
 ```
 
 The first checks for a nonempty tree, format, and archive seals. The others check coverage and new
-note relations in the index. Ordinary documents and self-links are not other decisions. Use
-`Independent: <reason>` only for an independent decision. Wire CI in each project; upstream scripts
-that check existing notes do not require a nonempty tree.
+note relations in the index. With `--range`, coverage checks the sources, configuration and `Note-Ref`
+of each commit. A later note cannot cover an earlier omission. `noteDirs` can specify multiple roots;
+an explicit `--config` takes precedence for coverage checks.
+Under the default root, directory documentation, designated guides and `.zh.md` translations do not
+count as decisions for either same-commit coverage or `Note-Ref`.
+For links to translations, the relation check looks up the main note in the same snapshot. The tree
+check requires the actual linked file, including a translation. It strips the query and fragment,
+then decodes the path once.
+
+Ordinary documents and self-links are not other decisions. Use `Independent: <reason>` only for an
+independent decision. Wire CI in each project; upstream scripts that check existing notes do not require a nonempty tree.
 
 ## Upstream merging
 
@@ -164,9 +218,9 @@ Bundled content comes from a pinned upstream commit and can be checked and merge
 
 ```sh
 npm run sync:latest                     # per-file compare against the upstream default branch
-node tools/sync-upstream.mjs --auto      # resolve upstream HEAD and merge to it (CI; implies --yes)
-node tools/sync-upstream.mjs --check    # compare against the pinned ref only, zero writes
-node tools/sync-upstream.mjs            # show a per-file diff summary; needs --yes to write
+node tools/sync-upstream.mjs --auto     # resolve upstream HEAD and update the local copy (implies --yes)
+node tools/sync-upstream.mjs --check    # compare with the pinned commit only, zero writes
+node tools/sync-upstream.mjs            # show differences; may update the manifest on a match
 node tools/sync-upstream.mjs --yes      # actually overwrite the bundled copy and record the manifest
 node tools/sync-upstream.mjs --ref <branch|commit>   # use another ref
 ```
@@ -175,29 +229,12 @@ node tools/sync-upstream.mjs --ref <branch|commit>   # use another ref
 
 | Command | Question it answers | Can it go red? |
 |---|---|---|
-| `--check` | Is the bundled copy byte-identical to **the pinned commit**? | **Almost always green** — the ref *is* the last synced commit |
-| `--latest` | Does the bundled copy match **the upstream default branch**? | Yes: exit 1 once it lags |
+| `--check` | Do local files match the managed files at the pinned commit? | Missing or different files fail the check. It does not check later upstream commits. |
+| `--latest` | Do known files on the upstream default branch match the local manifest digests? | Changes or missing files fail the check. It cannot discover new paths. |
 
-`--check` on its own is an **always-green gate**: it exists, passes every time, and
-verifies nothing. The real question is "has upstream published new commits", and the
-only way to answer it is to compare the local manifest against the upstream branch
-file by file. That is what `--latest` does, and `.github/workflows/verify.yml` runs it
-on every push, every PR, and daily on a schedule.
-
-Exit codes: `0` in sync, `1` lagging (genuinely red), `2` unable to check
-(network/rate limit). **`2` also fails the job** — otherwise "could not check" would
-be read as "no problem".
-
-**Why the default ref is a commit rather than `main`**: jsDelivr's **manifest cache**
-for branch names lags in practice — anchoring at `@main` returned a pre-refactor
-directory layout, so path enumeration failed. Its **file reads** are accurate, though
-(verified: the same file under `@main` and under the pinned commit is byte-identical),
-so `--latest` compares file contents against the local manifest and never relies on
-remote enumeration.
-
-**Why not ask the GitHub API for HEAD**: unauthenticated requests hit
-403 (rate limit exceeded) after 60/hour — a CI job running daily would inevitably
-trip it.
+Both checks use the network. `verify.yml` runs `sync:latest` on pushes to `main`, on PRs, daily and on
+manual dispatch. It fetches each path in the manifest to avoid stale jsDelivr branch directory listings.
+`--latest` exits `0` on a match, `1` on differences or `2` if comparison is unavailable. Both non-zero codes fail the job.
 
 After merging, always re-run:
 
@@ -211,6 +248,13 @@ Preview with `/agent-notes sync-skill`. Only use `--yes` after confirmation. Pro
 copies; bundled updates do not change them. Both setup paths preserve execution fixes and skip
 unknown local edits, extra files and the private plugin version marker. Review and merge conflicts
 by hand: a different file is not necessarily outdated.
+An exact copy of the previous patched format script can be upgraded from the same source. After a
+sync command writes files, sessions using the full policy in that worktree refresh their copy status.
+
+Project sync, setup and maintainer merges stage each batch before applying files individually.
+A merge groups the content, checksum manifest and source record. New files require hard link support.
+If a write fails, sync attempts to roll back. If recovery also fails, check the reported backups and
+current files before retrying. This does not guarantee recovery after a power loss.
 
 #### Check which scripts the project actually uses
 
@@ -218,17 +262,23 @@ by hand: a different file is not necessarily outdated.
 node tools/configure-notes-gate.mjs --root <project-directory> --dry-run
 ```
 
-The setup utility follows existing layouts including legacy `.agents/notes-scripts/`. After syncing,
+Setup follows existing layouts, including legacy `.agents/notes-scripts/`. If you run project scripts
+directly, sync them to get these fixes. Also update any standalone copy of the gate library, then
 run the project’s own CI entry point.
+Pass `--with-tools` to include both coverage and supersession checks. If the package is missing
+either script, setup exits with code 2 without changing the target project.
 
 ### Background updates of the bundled skill
 
-Checks run asynchronously at startup unless the plugin config sets `autoUpdate: false`.
-`/agent-notes status` shows the switch and most recent result since loading. An explicit
-`check-update` still checks online without writing either copy.
+By default, checks run asynchronously when the plugin loads. See Install to opt out; `/agent-notes off`
+does not control updates. `/agent-notes status` shows the switch and latest result since loading.
+Even if automatic checks are off, `/agent-notes check-update` still checks online without writing either copy.
 
 Only version discovery uses this repository’s `main`. The matching release tag supplies
-the version, manifest and digests. Missing tags, downgrades, incomplete downloads and
+the version, manifest and digests. Automatic updates and `check-update` also test the released
+scripts for compatibility with the installed plugin’s patches. If a patch cannot be applied
+(`补丁未命中`), the files and version marker stay unchanged. Upgrade the plugin and retry.
+Missing tags, downgrades, incomplete downloads and
 digest mismatches prevent installation. When local contents differ, the plugin downloads
 and verifies the full set, replaces only changed files, writes the marker last and refreshes
 the skill catalog. Write failures trigger rollback in reverse order. If recovery fails,
@@ -255,42 +305,27 @@ private API:
 
 ### Version numbers
 
-Marketplaces, official plugin indexes and third parties decide "is there an update"
-by **version number** — content changing while the version stays put reads as no update.
-Therefore:
+Package updates are identified by version. The bundled skill check compares file digests even at the
+same version. `node tools/bump-version.mjs [patch|minor|major]` only updates the version in the package
+manifest and lockfile. Review the date and changelog separately before release.
+An optional `Unreleased` section must appear once at the top without a date. The first released version
+must match the package and lockfile.
 
-- the auto-merge bumps `minor` (`0.2.0` → `0.3.0`) and pushes a `vX.Y.Z` tag;
-- manual releases use `node tools/bump-version.mjs [patch|minor|major]`;
-- checks compare file digests even at the same version instead of trusting a local marker.
+### Reviewing upstream updates
 
-### Upstream merges in automatically (no more manual runs)
+`.github/workflows/upstream-sync.yml` has read-only repository access and produces candidates only on `main` (daily or on demand).
+It resolves the upstream commit with `git ls-remote` and checks the local copy against the manifest.
+No change means no candidate. If changes pass the gates, maintainers can download the `upstream-sync-candidate` artifact:
 
-`.github/workflows/upstream-sync.yml` runs daily (and on demand):
+1. Follow `REVIEW.md` to branch from the indicated `main` revision. Regenerate the candidate if `main` has moved.
+2. Review and apply only `sync.patch`, including the `Unreleased` entry. Keep the `Note-Ref` from `COMMIT_EDITMSG`.
+   Once authorized, push the branch and open a PR. Merge only after review and a passing `verify` check.
+3. `release-preview.patch` is a preview of the version bump on top of the sync patch. **Keep it out of this PR.** A release requires separate authorization.
 
-1. `git ls-remote` to resolve the upstream branch's real HEAD;
-2. compare against the `ref` recorded in `tools/upstream-manifest.json` — **matching
-   is not enough**; it also verifies each local file against its digest (the ref only
-   records the last sync target, and local files may have been edited since). Any
-   discrepancy still goes through the merge;
-3. fetch and overwrite file by file, then update the manifest;
-4. **run verify / notes:gate / test / fault-injection before committing**;
-5. commit and push as `github-actions[bot]`.
-
-So the full chain is:
-
-```
-original upstream --(GitHub Action, daily)--> this repo --(async on plugin startup)--> user machines
-```
-
-Neither hop needs anyone to remember. If either fails the job goes red — nothing is
-skipped silently.
-
-**Why `git ls-remote` instead of the GitHub API**: unauthenticated requests hit 403
-after 60/hour, which a daily job would inevitably trip. The git protocol has no such
-limit.
-
-**Why resolve a commit instead of anchoring the branch name**: jsDelivr's manifest
-cache for branch names lags; anchoring a commit yields that commit's real tree.
+The workflow does not push, open or merge PRs, tag or publish. At startup the plugin checks the skill
+from a release tag, not a candidate patch.
+If the same pinned commit omits a previously recorded file, the check fails. For a confirmed deletion
+or rename, review and resolve the old local path before syncing to the new commit.
 
 ### When does the model see updated rules
 
@@ -308,11 +343,11 @@ old body. To be certain, re-trigger a skill load, or restart the host.
 ```sh
 npm test                       # behavior tests (real subprocesses, real files)
 npm run gate:fault-injection   # prove the gates can go red rather than being always-green
-npm run verify                 # package self-check: manifest / patch / zero-dep / bilingual docs + badge / vendored-vs-upstream digests
-npm run sync:check             # has upstream drifted? bundled copy vs the pinned ref, byte for byte (really goes red)
-npm run evidence               # real DSH skills, commands, scopes, prompts and tool execution with an isolated session fixture
-npm run check                  # every purely local gate in sequence (run this before pushing)
-npm run check:full             # check + evidence (needs a local DSH)
+npm run verify                 # manifest / patch / no @deepseek-ai dependencies / bilingual docs + badges / vendored digests
+npm run sync:check             # check the pinned commit online, not later upstream commits
+npm run evidence               # real DSH services with native and programmatic tool calls in an isolated session
+npm run check                  # project gates without host evidence; does not require DSH (run after committing)
+npm run check:full             # check + evidence (Node 24 and DSH host services)
 npm run hooks:install          # install the commit-msg hook: once per clone, after which a commit that should carry a note is stopped right there
 npm run archive:note -- <path> # archive and seal (the script computes the hashes — never hand-edit the manifest)
 npm run doc:budget             # documentation size budget (going over goes red and asks you to condense rather than raise the ceiling)
@@ -322,23 +357,25 @@ npm run doc:budget             # documentation size budget (going over goes red 
 
 `hooks:install` deserves its own note: it attaches the "this change should carry a decision note" check to your local `commit-msg`, so you get the feedback at commit time. But a hook can be bypassed with `git commit --no-verify`, so **the CI gate is the authoritative one** — you want both.
 
-> `npm run evidence` and the integration tests need to locate a DSH installation. They auto-detect `$DSH_HOME`, `~/.dsh`, and each profile's `node_modules`; for non-standard layouts such as a bundled desktop install, point at it explicitly:
+> Use Node 24 and the full set of DSH services for native and programmatic tool calls with `npm run evidence`.
+> CI keeps the main checks on Node 22. On Node 24, it installs and tests the required host services
+> separately for `latest` and `alpha` in isolated directories. If discovery fails, set `DSH_DIST` to a
+> host dependency directory or DSH CLI entry point directly readable by Node, for example:
 >
 > ```sh
 > DSH_DIST=/path/to/dsh/lib/bin.js npm run evidence
 > ```
 >
-> When detection fails, `evidence` **fails loudly (exit code 2)** rather than pretending to pass; the integration tests degrade to a same-contract harness and state which mode they used in their output.
+> If no DSH installation is found, `evidence` exits with `2`. A fallback integration harness does not count as host evidence.
 
 ## Design constraint (why zero `@deepseek-ai` dependencies)
 
-This plugin **imports no `@deepseek-ai/*` package**: a profile's `node_modules` resolves `@deepseek-ai` only to `cosmokit`/`schemastery`, so a plugin cannot reach the DSH type packages at runtime. Therefore:
+The plugin imports no `@deepseek-ai/*` packages and does not assume a profile can resolve the host’s
+internal packages. It uses the host APIs structurally, leaves unavailable optional services off and
+registers tools as plain `ToolDefinition` objects.
 
-- host APIs are used **structurally** (`ctx.skills` / `ctx.tools` / `ctx.commands` / `ctx.systemPrompt` / `ctx.agents`), and a missing capability degrades to off instead of crashing;
-- under `lib/`, only Node built-ins are used (both the browser half and the host half);
-- tools are registered as **plain objects** (DSH accepts a raw `ToolDefinition`; MCP tools arrive that way).
-
-`lib/` must not import `@deepseek-ai/*`. The existing `mdast-util-from-markdown` dependency is used for checks and loaded on demand by note queries.
+The plugin still needs `mdast-util-from-markdown` at **runtime**. The checks and
+on-demand note queries use it to parse Markdown.
 
 ## Components
 
@@ -359,7 +396,7 @@ This plugin **imports no `@deepseek-ai/*` package**: a profile's `node_modules` 
 ## Known limitations
 
 - The **board template references external Google Fonts**, so offline use falls back to system fonts; functionality is unaffected.
-- Upstream syncing depends on jsDelivr reachability; when unreachable, `sync` fails loudly rather than skipping silently.
+- For pinned commits, an interrupted directory or file request can switch to another source for the same commit. Checks still require the network; the local manifest is not a substitute. Branches never switch sources.
 - DSH is in developer preview. Host API changes may require follow-up.
 - Overrides are pruned only on permanent deletion events. Archiving, closing or missing a notification leaves them intact.
 - Host-repository CI wiring is left to you; the plugin does not modify repositories.

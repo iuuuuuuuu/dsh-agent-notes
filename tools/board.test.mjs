@@ -16,7 +16,7 @@ import { fileURLToPath } from 'node:url';
 
 import { ARCHIVED_CARD_PATCH_ID, DRAWER_PATCH_ID, injectResponsiveCss, RESPONSIVE_CSS, RESPONSIVE_STYLE_ID } from '../lib/board-responsive.js';
 import { MARKDOWN_TABLE_PATCH_ID } from '../lib/board-markdown.js';
-import { buildBoard, buildBoardFromRoots, buildInlineData, noteCacheStats, parseNote, scanNotes } from '../lib/board.js';
+import { buildBoard, buildBoardFromRoots, buildInlineData, hasAgentNotes, noteCacheStats, parseNote, scanNotes } from '../lib/board.js';
 import { firstLines, isInside, registerBoardRoutes, renderNoticePage, revisionOf } from '../lib/board-route.js';
 import { clearGitProbeCache, listGitChildren, originOf, resolveNotesRoots } from '../lib/notes.js';
 
@@ -175,6 +175,26 @@ test('board: 链接按源文件定位，保留同目录、锚点与跨类引用�
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('board: 翻译旁挂不单独建卡，链接仍归到主篇，保留待修正文档', t => {
+  const { dir, root } = makeRepo([
+    { lifecycle: 'implemented', class: 'feature', file: '2026-01-01-a.zh.md', body: noteBody('译文') }
+  ]);
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  assert.equal(hasAgentNotes(root), false);
+  assert.equal(buildBoard(root).total, 0);
+
+  const folder = join(root, 'implemented', 'feature');
+  writeFileSync(join(folder, 'README.md'), '# 说明');
+  writeFileSync(join(folder, '2026-01-01-a.md'), noteBody('主篇'));
+  writeFileSync(join(folder, '2026-01-02-b.md'), noteBody('引用') + '[翻译](2026-01-01-a.zh.md#决定)');
+  const rows = buildInlineData([root]);
+  assert.deepEqual(rows.map(row => row.id), [
+    'implemented/feature/2026-01-02-b.md', 'implemented/feature/2026-01-01-a.md', 'implemented/feature/README.md'
+  ]);
+  assert.equal(rows[1].title, '主篇');
+  assert.deepEqual(rows[0].outLinks, [rows[1].id]);
 });
 
 test('索引：条数与权重独立受限，淘汰后仍能重建全文', t => {
@@ -881,6 +901,12 @@ test('board-route: /data 端点返回数据 + revision，且 revision 随内容�
     const again = JSON.parse((await call('/agent-notes/data?session=x')).body);
     assert.equal(again.revision, p1.revision, '内容没变时 revision 必须稳定');
 
+    const before = noteCacheStats();
+    writeFileSync(join(root, 'implemented', 'process', '2026-01-01-a.zh.md'), noteBody('译文'));
+    const translated = await call(`/agent-notes/data?session=x&revision=${p1.revision}`);
+    assert.deepEqual(JSON.parse(translated.body), { revision: p1.revision, unchanged: true }, '旁挂不改变展示快照');
+    assert.equal(noteCacheStats().misses, before.misses, '不读取或索引旁挂');
+
     /* 端点必须真的应用了 rawBody 瘦身 —— 只测 firstLines 单元不够。
        故障注入实测过：把端点里的 firstLines(...) 改回 note.rawBody，
        仅测单元的断言仍然全绿，这是假绿。 */
@@ -1156,6 +1182,22 @@ test('board: 多个 worktree 的笔记合并，当前工作树优先', () => {
   }
 });
 
+test('board: 多根中一处不可读时拒绝残缺快照，自动策略仍可宽容探测', t => {
+  const { dir, root } = makeRepo([
+    { lifecycle: 'implemented', class: 'feature', file: '2026-01-01-x.md', body: noteBody() }
+  ]);
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const broken = join(dir, 'broken');
+  writeFileSync(broken, '普通文件');
+  assert.equal(hasAgentNotes(broken), false);
+  assert.throws(() => hasAgentNotes(broken, { strict: true }), { code: 'ENOTDIR' });
+  assert.throws(() => buildBoardFromRoots([root, broken]), { code: 'ENOTDIR' });
+  assert.throws(() => buildInlineData([broken, root]), { code: 'ENOTDIR' });
+  rmSync(broken);
+  assert.equal(hasAgentNotes(broken, { strict: true }), false);
+  assert.deepEqual(buildInlineData([root, broken]), buildInlineData([root]));
+});
+
 test('board: 全部根都不存在时 exists=false，不冒充「有树但空」', () => {
   const { dir } = makeRepo();
   try {
@@ -1262,10 +1304,9 @@ test('notes: resolveNotesRoots 在容器目录下真的排除别人的仓库', (
   }
 });
 
-test('board-route: /status 回「这个仓库在用笔记吗」，且恒 200', async () => {
+test('board-route: /status 对正常判定和普通判据异常都回 200', async () => {
   /* 2026-11-12 起，看板 tab 由这条端点决定要不要出现（开关按钮已删除）。
-     它必须**恒 200**：「这个仓库没用笔记」是正常答案，不是错误 ——
-     回 4xx 会让前端把「没笔记」显示成「读不到」。 */
+     「这个仓库没用笔记」是正常答案，不能回 4xx。真实扫描失败另由 HTTP 用例验证。 */
   const handlers = [];
   const ctx = ctxWithWebServer((route) => { handlers.push(route); });
 

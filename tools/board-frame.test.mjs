@@ -24,9 +24,9 @@ test('board frame: 真实浏览器区分空文档与已渲染看板，恢复后�
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const roots = ['current', 'other & tree'].map(name => join(dir, name, '.agents', 'notes'));
   const id = 'implemented/feature/2026-12-31-live.md';
-  const write = (root, title, path = id) => {
+  const write = (root, title, path = id, problem = title) => {
     mkdirSync(join(root, 'implemented', 'feature'), { recursive: true });
-    writeFileSync(join(root, path), `# Agent Note: ${title}\n\nStatus: implemented\n\n## Problem\n${title}`);
+    writeFileSync(join(root, path), `# Agent Note: ${title}\n\nStatus: implemented\n\n## Problem\n${problem}`);
   };
   write(roots[0], '内联版本');
   write(roots[1], '同路径副本');
@@ -34,11 +34,36 @@ test('board frame: 真实浏览器区分空文档与已渲染看板，恢复后�
   const hosted = [join(dir, 'hosted', '.agents', 'notes'), join(dir, 'copy', '.agents', 'notes')];
   const custom = join(dir, 'custom');
   write(custom, '自定义笔记');
-  const sampleRoots = { hosted, custom: [custom], fresh: [join(dir, 'fresh', '.agents', 'notes')] };
+  const links = ['links', 'links-copy'].map(name => join(dir, name, '.agents', 'notes'));
+  const search = join(dir, 'search', '.agents', 'notes');
+  const sampleRoots = { hosted, links, search: [search], custom: [custom], fresh: [join(dir, 'fresh', '.agents', 'notes')] };
   write(hosted[0], '窄屏搜索');
   write(hosted[1], '窄屏搜索');
   write(hosted[0], '精确目标', 'implemented/feature/2026-12-29-live-full.md');
   write(hosted[0], '入口 [跳转](2026-12-29-live-full.md#problem)', 'implemented/feature/2026-12-30-link.md');
+  const encodedTarget = '2026-12-29-方案 A#1 50%.md';
+  const parenTarget = '2026-12-29-方案(二).md';
+  const parenPath = `./${parenTarget}?view=full#problem`;
+  const parenLinks = `[第二方案](${parenPath}) [编码方案](./${encodeURIComponent(parenTarget)}?view=full#problem)`;
+  write(links[0], '编码目标', 'implemented/feature/' + encodedTarget);
+  write(links[0], '括号目标', 'implemented/feature/' + parenTarget);
+  write(links[0], '说明文档', 'implemented/feature/README.md');
+  write(links[0], '当前入口', id, '[编码残缺](2026-12-29-%2.md) [说明](README.md) '
+    + `[编码链接](./${encodeURIComponent(encodedTarget)}?view=full#problem) ${parenLinks}`);
+  write(links[1], '备用入口', id, '[含查询](2026-12-28-copy.md?plain=1#problem)');
+  write(links[1], '备用目标', 'implemented/feature/2026-12-28-copy.md');
+  // 正文和示例故意指向同一目标：不能靠 outLinks 里没有目标，掩盖示例被改写。
+  const listId = 'implemented/feature/2026-12-28-list.md';
+  const listBody = [
+    `- 第一层\n  - 第二层：\n    [嵌套续行](${parenPath})`,
+    `10. 参考：\n    [编号续行](./${encodeURIComponent(parenTarget)}?view=full#problem)`,
+    `> ~~~md\n> [引文示例](${parenPath})\n> ~~~`,
+    `- ~~~md\n  [列表示例](${parenPath})\n  ~~~`
+  ].join('\n\n');
+  write(links[0], '列表入口', listId, listBody);
+  write(search, '缓存策略');
+  write(search, '存储方案', 'implemented/feature/2026-12-30-storage.md',
+    '选择存储方式。\n\n## Alternatives considered\n\n- 本地文件：不便共享\n- 远程数据库：依赖网络');
   let board, offline = false;
   registerBoardRoutes({ inject(_, mount) { mount({ webServer: { register(route) { board = route.handler; } } }); } }, {
     notesRootFor: key => offline ? undefined : sampleRoots[key] ?? roots
@@ -190,7 +215,21 @@ test('board frame: 真实浏览器区分空文档与已渲染看板，恢复后�
         await page.evaluate(() => { frame.style.display = ''; });
         await page.waitForFunction(() => frame.contentWindow.__agentNotesLive.phase === 'error');
         assert.equal((await snapshot()).revision, first.revision);
+        // 即便另一棵工作树仍可读，也不能用部分扫描的结果替换已经打开的正文。
+        rmSync(roots[0], { recursive: true });
+        writeFileSync(roots[0], '不是笔记目录');
         offline = false;
+        await page.evaluate(() => frame.contentWindow.dispatchEvent(new Event('focus')));
+        await page.waitForFunction(() => frame.contentWindow.__agentNotesLive.error === 'HTTP 500');
+        const failed = await snapshot();
+        assert.match(failed.status, /同步失败，将自动重试/);
+        assert.equal(failed.revision, first.revision);
+        assert.equal(failed.applied, first.applied);
+        assert.deepEqual(failed.labels, opened.labels);
+        assert.equal(failed.title, opened.title);
+        assert.equal(failed.source, opened.source);
+        assert.ok(await page.evaluate(() => !!frame.contentDocument.querySelector('#drawer-console.open')));
+        rmSync(roots[0]);
         await page.evaluate(() => frame.contentWindow.dispatchEvent(new Event('focus')));
         await page.waitForFunction(() => frame.contentWindow.__agentNotesLive.applied === 2);
         const updated = await snapshot();
@@ -265,6 +304,7 @@ test('board frame: 真实浏览器区分空文档与已渲染看板，恢复后�
       } finally { await page.close(); }
     });
     await t.test('窄屏下真实点击搜索、筛选、复位与抽屉链接；同内容副本不报差异', async () => {
+      const directEnter = [];
       for (const width of [360, 400, 600]) {
         const { page, ui, errors } = await hostedFrame('hosted', width);
         try {
@@ -291,6 +331,16 @@ test('board frame: 真实浏览器区分空文档与已渲染看板，恢复后�
           })), true, width + 'px 筛选项不应超出容器');
           await ui.locator('#select-status').selectOption('archived');
           assert.equal(await ui.locator('#matrix-matched-count').innerText(), '匹配 0 条');
+          await query.fill('');
+          await query.fill('窄屏搜索');
+          const footer = ui.locator('.popover-footer');
+          assert.match(await footer.innerText(), /共找到\s*1\s*项决策/);
+          assert.equal(await ui.locator('.popover-item.selected').count(), 0);
+          assert.equal(await footer.evaluate(el => el.scrollWidth <= el.clientWidth && el.getBoundingClientRect().right <= innerWidth), true);
+          const hint = await footer.locator('span:last-child').innerText();
+          await query.press('Enter');
+          assert.equal(await query.inputValue(), '窄屏搜索');
+          directEnter.push([width, hint, await ui.locator('#select-status').inputValue(), await ui.locator('#matrix-matched-count').innerText()]);
           await ui.locator('#btn-reset-matrix-filter').click();
           assert.equal(await ui.locator('#matrix-matched-count').innerText(), '匹配 3 条');
           await ui.locator('.matrix-row-cell').filter({ hasText: '入口' }).click();
@@ -299,6 +349,147 @@ test('board frame: 真实浏览器区分空文档与已渲染看板，恢复后�
           assert.deepEqual(errors, []);
         } finally { await page.close(); }
       }
+      assert.deepEqual(directEnter, [360, 400, 600].map(width =>
+        [width, '未选中时回车打开清单，保留筛选', 'archived', '匹配 0 条']));
+    });
+    await t.test('同篇同目标的列表续行可跳转，列表和引文中的围栏示例不跳转', async () => {
+      const { page, ui, errors } = await hostedFrame('links');
+      try {
+        const entry = await page.evaluate(id => frame.contentWindow.__INLINE_DATA__.find(n => n.id === id), listId);
+        assert.deepEqual(entry.outLinks, ['implemented/feature/' + parenTarget]);
+        assert.equal(entry.problem, listBody);
+        await ui.locator('[data-view=directory]').click();
+        const destinations = [];
+        for (const label of ['嵌套续行', '编号续行', '引文示例', '列表示例']) {
+          await ui.locator('.matrix-row-cell').filter({ hasText: '列表入口' }).click();
+          await ui.locator('#dr-body-problem .md-deep-link').filter({ hasText: label }).click();
+          destinations.push([label, await ui.locator('#dr-headline').innerText()]);
+          await ui.locator('#btn-console-close').click();
+        }
+        assert.deepEqual(destinations, [
+          ['嵌套续行', '括号目标'], ['编号续行', '括号目标'], ['引文示例', '列表入口'], ['列表示例', '列表入口']
+        ]);
+        assert.deepEqual(errors, []);
+      } finally { await page.close(); }
+    });
+    await t.test('正文按本次快照跳转：路径只解码一次，换源后使用新关系', async () => {
+      const { page, ui, errors } = await hostedFrame('links');
+      try {
+        await ui.locator('[data-view=directory]').click();
+        const row = ui.locator('.matrix-row-cell').filter({ hasText: '当前入口' });
+        const headline = ui.locator('#dr-headline');
+        const bodyLink = ui.locator('#dr-body-problem .md-deep-link');
+        await row.click();
+        assert.match(await ui.locator('#dr-lineage-stream').innerText(), /编码目标/);
+        const entry = await page.evaluate(id => frame.contentWindow.__INLINE_DATA__.find(note => note.id === id), id);
+        assert.ok(entry.outLinks.includes('implemented/feature/' + parenTarget));
+        assert.ok(entry.rawBody.endsWith(parenLinks) && entry.problem.endsWith(parenLinks));
+        const text = await ui.locator('#dr-body-problem').innerText();
+        const parens = [];
+        for (const label of ['第二方案', '编码方案']) {
+          const link = bodyLink.filter({ hasText: label });
+          const path = decodeURIComponent(await link.getAttribute('data-deep-link'));
+          await link.click();
+          parens.push([path, await headline.innerText()]);
+          await ui.locator('#btn-console-close').click();
+          await row.click();
+        }
+        for (const label of ['编码残缺', '说明']) {
+          await bodyLink.filter({ hasText: label }).click();
+          assert.equal(await headline.innerText(), '当前入口', '坏编码与清单里的非关系目标都不能跳转');
+        }
+        await bodyLink.filter({ hasText: '编码链接' }).click();
+        const destinations = [await headline.innerText()];
+        await ui.locator('#btn-console-close').click();
+        await row.click();
+        rmSync(join(links[0], id));
+        await page.evaluate(() => frame.contentWindow.dispatchEvent(new Event('focus')));
+        await headline.filter({ hasText: '备用入口' }).waitFor();
+        assert.match(await ui.locator('#an-drawer-source').innerText(), /其他工作树/);
+        assert.match(await ui.locator('#dr-lineage-stream').innerText(), /备用目标/);
+        await bodyLink.click();
+        destinations.push(await headline.innerText());
+        assert.deepEqual(destinations, ['编码目标', '备用目标']);
+        assert.deepEqual(parens, [[parenPath, '括号目标'], [parenPath, '括号目标']]);
+        assert.equal(text, '编码残缺 说明 编码链接 第二方案 编码方案');
+        assert.deepEqual(errors, []);
+      } finally { await page.close(); }
+    });
+    await t.test('清单复位与首页卡片都解除全局词对避坑的过滤，保留本地筛选', async () => {
+      const { page, ui, errors } = await hostedFrame('search');
+      try {
+        const query = ui.locator('#global-query');
+        const local = ui.locator('#alt-query-input');
+        const cards = ui.locator('.pitfall-dossier');
+        const reset = ui.locator('#btn-reset-matrix-filter');
+        const alternatives = ui.locator('[data-view=alternatives]');
+        await page.evaluate(() => {
+          let count = 0;
+          new MutationObserver(changes => { count += changes.length; })
+            .observe(frame.contentDocument.getElementById('pitfalls-grid'), { childList: true });
+          window.altRenders = () => count;
+        });
+        const renders = () => page.evaluate(() => window.altRenders());
+        const results = [];
+        for (const action of ['重置筛选', '现行落地', '已归档']) {
+          await query.fill('缓存策略');
+          await query.press('Enter');
+          assert.equal(await cards.count(), 0);
+          const before = await renders();
+          if (action === '重置筛选') await reset.click();
+          else {
+            await ui.locator('[data-view=baseline]').click();
+            await ui.locator('.kpi-instrument').filter({ hasText: action }).click();
+          }
+          assert.equal(await query.inputValue(), '');
+          await alternatives.click();
+          assert.equal(await local.inputValue(), '');
+          results.push([action, await cards.count(), await renders() - before]);
+        }
+        assert.deepEqual(results, [['重置筛选', 2, 1], ['现行落地', 2, 1], ['已归档', 2, 1]]);
+        await query.fill('缓存策略');
+        const beforeClear = await renders();
+        await query.fill('');
+        assert.equal(await renders() - beforeClear, 1, '直接清空全局词不重复重绘');
+        await ui.locator('[data-view=directory]').click();
+        await reset.click();
+        await alternatives.click();
+        await local.fill('本地文件');
+        assert.equal(await cards.count(), 1);
+        await query.fill('缓存策略');
+        assert.equal(await cards.count(), 0);
+        const beforeLocalClear = await renders();
+        const selection = async () => [await query.inputValue(), await local.inputValue(), await cards.count(), await renders() - beforeLocalClear];
+        await query.fill('');
+        const manual = await selection();
+        await ui.locator('[data-view=directory]').click();
+        assert.equal(await ui.locator('#matrix-matched-count').innerText(), '匹配 2 条');
+        await reset.click();
+        const afterReset = await selection();
+        await ui.locator('[data-view=baseline]').click();
+        await ui.locator('#an-archived-card').click();
+        await alternatives.click();
+        const expected = ['', '本地文件', 1, 1];
+        assert.deepEqual([manual, afterReset, await selection()], [expected, expected, expected],
+          '手动清空须一次恢复本地筛选，随后清单复位或统计卡不应再重绘智库');
+        assert.match(await cards.innerText(), /本地文件/);
+        await query.fill('缓存策略');
+        await query.press('Enter');
+        await reset.click();
+        await alternatives.click();
+        assert.equal(await local.inputValue(), '本地文件');
+        assert.match(await cards.innerText(), /本地文件/);
+        await query.fill('缓存策略');
+        await query.press('Escape');
+        await local.fill('远程数据库');
+        const beforeReset = await renders();
+        await ui.locator('[data-view=directory]').click();
+        await reset.click();
+        await alternatives.click();
+        assert.match(await cards.innerText(), /远程数据库/);
+        assert.equal(await renders(), beforeReset, '本地筛选已生效时不重绘避坑列表');
+        assert.deepEqual(errors, []);
+      } finally { await page.close(); }
     });
     await t.test('自定义根不提供默认注释复制', async () => {
       const { page, ui, errors } = await hostedFrame('custom');

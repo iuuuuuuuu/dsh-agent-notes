@@ -43,6 +43,13 @@ test('版本变了就提示，且指名两个版本号', () => {
   assert.match(hint, /只出现一次/, '必须告诉模型别反复提');
 });
 
+test('命令停用时仍说明版本与项目副本，不推荐不存在的同步命令', () => {
+  const hint = buildVersionChangeHint({ current: '0.9.0', lastSeen: '0.8.0', registerCommands: false });
+  assert.match(hint, /0[.]8[.]0.*0[.]9[.]0/);
+  assert.match(hint, /副本.*不会/);
+  assert.doesNotMatch(hint, /sync-skill/);
+});
+
 test('降级说成「回退」，并提醒可能是装错包', () => {
   const hint = buildVersionChangeHint({ current: '0.8.0', lastSeen: '0.9.0' });
   assert.match(hint, /回退/);

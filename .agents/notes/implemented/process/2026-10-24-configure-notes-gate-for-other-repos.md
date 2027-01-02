@@ -22,6 +22,9 @@ Status: implemented
 - 能不能手工发现：不能。同一份文件在不同仓库里有四种形态（原文、旧版、本地分叉、缺失），
   靠 diff 猜不出哪份是「旧」、哪份是「人家改的」。
 
+安装包缺少一份仓库级工具时，跳过缺件会让配置和检查同时漏项：只安装了一份，
+随后 `--with-tools --check` 仍报告全部一致。
+
 ## Decision
 
 新增 `tools/configure-notes-gate.mjs --root <仓库>`，做三件**克制**的事：
@@ -34,8 +37,10 @@ Status: implemented
    - 都没有 → 建官方 `.agents/skills/agent-notes/`。
 2. **只覆盖能证明是旧副本的文件**：与「未打补丁的原文」逐字相同 ⇒ 纯升级，写；
    其它不同 ⇒ 视为**本地改过**，跳过并打印原因（`--force` 才覆盖）。
-3. **不碰**目标仓库的 `.agents/notes/`（那是内容）、它自己的门禁壳（`notes-gate.mjs`）
-   与项目专用脚本（`notes-coverage.mjs` 之类）。
+3. **不碰**目标仓库的 `.agents/notes/` 和门禁壳（`notes-gate.mjs`）。默认不读取仓库级工具。
+   指定 `--with-tools` 时，生成计划必须读到安装包中的 `tools/notes-coverage.mjs` 和
+   `tools/notes-supersession.mjs`。缺一份就点名报错、退出 2，技能文件也不写入。
+   目标仓库已有的不同版本仍按原规则保护。
 
 `--check` 供 CI 用（配套落后即退 1）；`--dry-run` 只打印计划。
 
@@ -60,8 +65,8 @@ Status: implemented
 - **代价与已知上限**：「旧副本」的判定靠**与未打补丁原文逐字相同**。上游一旦改动这些脚本，
   旧副本就不再逐字相同 ⇒ 会被当成「本地改过」而跳过。这是保守方向（宁可不改），
   代价是升级会变迟钝，需要人看一眼 `--check` 的报告。
-- **代价与已知上限**：工具只同步 `scripts/`、`assets/` 与（新建时）`SKILL.md`/`references`/`templates`。
-  目标仓库若自己扩了 `notes-gate.mjs` 之类的壳，那层不会被更新 —— 有意为之。
+- **代价与已知上限**：默认同步 `scripts/` 和 `assets/`。插件认得的新旧技能名下，新建和已有副本都会补齐缺失的 `SKILL.md`、`references/` 和 `templates/`；仅脚本布局和其他名称的目录不补这三项。
+  项目自行扩展的 `notes-gate.mjs` 等外壳不在同步范围内。
 - **代价与已知上限**：它**不写笔记、不提交**。每个仓库要不要为这次同步留记录，由那个仓库自己决定；
   本轮用的是 `Note-Skip:`（机械同步，决策在插件仓库记过一次）—— 同一个决定写 6 遍是噪声。
 - **重访信号**：
@@ -73,11 +78,15 @@ Status: implemented
 ## Verification
 
 ```sh
-node --test tools/configure-notes-gate.test.mjs   # 8 tests / 8 pass
+node --test tools/configure-notes-gate.test.mjs
 npm run gate:fault-injection                      # 51 个测试文件全部登记
 ```
 
-8 条用例覆盖：三种布局选择、旧副本安全升级、本地修改跳过（含 `--force`）、
+隔离安装包分别只带其中一份工具：`--with-tools` 的配置、`--check` 和 `--dry-run` 均应
+退出 2，指出缺少的文件，目标目录不变。补齐后重试，两份工具与安装包逐字节一致，检查退出 0。
+两份都不带时，不指定 `--with-tools` 的配置和检查仍能通过。
+
+最初 8 条用例覆盖：三种布局选择、旧副本安全升级、本地修改跳过（含 `--force`）、
 `--check` 的 1/0、`--dry-run` 不落盘，以及**端到端**那条（配置后用目标仓库**自己的**
 格式门禁跑一篇「行内代码写 `<!--`」的笔记，必须 `exit 0`）。
 

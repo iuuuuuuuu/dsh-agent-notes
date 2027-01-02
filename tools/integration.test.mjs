@@ -12,12 +12,16 @@
  * 用真实 DSH 的 cordis 包（profile 里可解析），确保是同一套调度。
  */
 import { strict as assert } from 'node:assert';
-import { mkdtempSync, rmSync, existsSync, readFileSync, mkdirSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, rmSync, rmdirSync, existsSync, readFileSync, mkdirSync, renameSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
+import { setImmediate as flush } from 'node:timers/promises';
+import { noteCacheStats } from '../lib/board.js';
+import { applyPlan, buildSkillPlan, PROJECT_SKILL_REL } from '../lib/skill-plan.js';
+import { mirrorPath, readMirror } from '../lib/projection.js';
 
 /* 挂载外壳与 config.test.mjs 共用同一份实现（tools/harness.mjs）：
    外壳不是被测对象，两处各写一份会让它成为不一致的来源。 */
@@ -396,4 +400,425 @@ test('关闭工具或命令时，会话规范只提可用的入口', t => {
     assert.equal(text.includes('sync-skill'), config.registerCommands !== false);
     assert.match(text, /新决定必写.*Note-Ref.*按需.*Note-Skip/);
   }
+});
+
+// 走 apply 注册的真实监听器，查会话级工具、提示与收件箱，不用状态工具代替挂载结果。
+function eventProject(t, initial) {
+  const { dir, file } = tempState();
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  if (initial) writeFileSync(file, JSON.stringify({ version: 1, ...initial }));
+  const repo = join(dir, 'app');
+  const src = join(repo, 'src');
+  const other = join(dir, 'app-old');
+  for (const path of [join(repo, '.git'), src, other]) mkdirSync(path, { recursive: true });
+  const sessions = new Map();
+  const resolved = [];
+  const { registered } = mount({ stateFile: file, config: {}, sessions, workingDirectory: {
+    get(session) { resolved.push(session.id); return session.header.cwd; }
+  } });
+  function event(name, ...args) {
+    const listeners = registered.listeners.get(name);
+    assert.ok(listeners?.length, name);
+    for (const listener of listeners) assert.equal(listener(...args), undefined);
+  }
+  function open(id, cwd) {
+    const session = { id, header: { cwd } };
+    sessions.set(id, session);
+    const tools = new Map();
+    const messages = [];
+    const agent = { id, session, inject(message) { messages.push(message.content[0].text); },
+      ctx: { systemPrompt: registered.prompt, tools: { register(tool) {
+        assert.equal(tools.has(tool.name), false);
+        tools.set(tool.name, tool);
+        return () => tools.delete(tool.name);
+      } } } };
+    event('agent/created', { agent });
+    const result = (name, value) => event('tools/result', { agent, name }, { isError: false, value });
+    return { agent, session, tools, messages, result,
+      command: rawInput => registered.commands[0].handler({ agent, rawInput }),
+      section: () => registered.sections.find(s => s.name === `agent-notes:policy:${id}`),
+      search: () => tools.get('agent_notes_search').execute({}, { agent }),
+      read: path => result('read', { path, lines: [{ number: 1, text: readFileSync(path, 'utf8') }] })
+    };
+  }
+  function note(slug, title, body, lifecycle = 'implemented') {
+    const folder = join(repo, '.agents', 'notes', lifecycle, 'feature');
+    mkdirSync(folder, { recursive: true });
+    const path = join(folder, `2026-01-01-${slug}.md`);
+    writeFileSync(path, `# Agent Note: ${title}\n\nStatus: ${lifecycle}\n\n## Decision\n${body}\n`);
+    return path;
+  }
+  function source(name) {
+    const path = join(src, `${name}.ts`);
+    writeFileSync(path, '源码内容不进收件箱');
+    return path;
+  }
+  return { repo, src, other, file, open, event, resolved, note, source };
+}
+
+function visits() {
+  const { hits, misses } = noteCacheStats();
+  return hits + misses;
+}
+
+test('会话开关：五个独立项目只重判实际变更的会话，退出后清理不重扫', async t => {
+  const { repo, other, file, open, event, resolved } = eventProject(t);
+  const ids = ['a', 'b', 'c', 'd', 'e'];
+  const sites = ids.map(id => {
+    const cwd = id === 'a' ? repo : join(other, id);
+    const folder = join(cwd, '.agents', 'notes', 'implemented', 'feature');
+    mkdirSync(join(cwd, '.git'), { recursive: true });
+    mkdirSync(folder, { recursive: true });
+    writeFileSync(join(folder, '2026-01-01-first.md'), '# Agent Note: 项目笔记\n\nStatus: implemented\n');
+    return open(id, cwd);
+  });
+  for (const site of sites) assert.equal(site.tools.size, 5);
+  resolved.length = 0;
+  let before = visits();
+  function check(expected, scans) {
+    assert.deepEqual(resolved.splice(0).sort(), expected);
+    assert.equal(visits() - before, scans);
+    before = visits();
+  }
+  const same = '{"global":null}\n';
+  writeFileSync(mirrorPath(file), same);
+  await sites[0].command('off');
+  check(['a'], 0);
+  assert.equal(sites[0].section(), undefined);
+  await sites[0].command('off');
+  check([], 0);
+  event('agent/disposed', { agent: sites[0].agent });
+  event('workspace/session-deleted', { sessionIds: ['a', 'c'] });
+  check([], 0);
+  assert.equal(readFileSync(mirrorPath(file), 'utf8'), same, '全局值未变，不替换同值镜像');
+
+  await sites[1].command('off');
+  check(['b'], 0);
+  event('workspace/session-deleted', { sessionIds: ['b', 'b', 'c'] });
+  check(['b'], 1);
+  event('workspace/session-deleted', { sessionIds: ['b'] });
+  check([], 0);
+  await sites[1].command('off --global');
+  check(ids.slice(1), 0);
+  await sites[1].command('off --global');
+  check([], 0);
+  await sites[1].command('reset --global');
+  check(ids.slice(1), 4);
+  for (const site of sites.slice(1)) assert.equal(site.tools.size, 5);
+});
+
+test('全局镜像：局部变更可补回缺失或修正纯镜像，不改写同值、未知内容和其他状态', async t => {
+  const { dir } = tempState();
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const stateFile = join(dir, 'custom.json');
+  const { registered } = mount({ stateFile });
+  const command = rawInput => registered.commands[0].handler({ agent: { id: 'me' }, rawInput });
+  const mirror = mirrorPath(stateFile);
+  rmSync(mirror);
+  await command('off');
+  assert.deepEqual(JSON.parse(readFileSync(mirror, 'utf8')), { global: null });
+  await command('on --global');
+  const same = '{"global":true}\n';
+  writeFileSync(mirror, same);
+  await command('on');
+  assert.equal(readFileSync(mirror, 'utf8'), same);
+  writeFileSync(mirror, '{"global":false}');
+  await command('reset');
+  assert.equal(readMirror(stateFile), true);
+  for (const unknown of ['{', '{"global":1}', '{"global":false,"version":1,"sessions":{"other":true}}']) {
+    writeFileSync(mirror, unknown);
+    for (const input of ['off', 'reset']) assert.equal((await command(input)).kind, 'success');
+    assert.equal(readFileSync(mirror, 'utf8'), unknown);
+  }
+});
+
+test('同项目写入首篇、补丁删除末篇：根目录和子目录同步挂卸，不重判其他项目', async t => {
+  const { repo, src, other, open, resolved, note, source } = eventProject(t);
+  const lib = join(repo, 'lib');
+  mkdirSync(lib);
+  const writer = open('writer', repo);
+  const reader = open('reader', src);
+  const sibling = open('sibling', lib);
+  const outside = open('outside', other);
+  const guide = outside.section();
+  assert.equal(reader.tools.size, 0);
+  assert.doesNotMatch(reader.section().text, /Note-Ref/);
+  const path = note('first', '首篇', '使用 `src/main.ts`。');
+  resolved.length = 0;
+  const readme = join(repo, 'README.md');
+  writeFileSync(readme, '项目说明');
+  writer.result('write', { path: readme });
+  assert.deepEqual(resolved, [], '普通 Markdown 不是笔记变化');
+  writer.result('write', { path });
+  assert.deepEqual(resolved.sort(), ['reader', 'sibling', 'writer']);
+  for (const live of [writer, reader, sibling]) {
+    assert.match(live.section().text, /Note-Ref/);
+    assert.equal(live.tools.size, 5);
+  }
+  assert.equal((await reader.search()).items[0].title, '首篇');
+  reader.read(source('main'));
+  await flush();
+  assert.match(reader.messages[0], /首篇/);
+  const old = reader.tools.get('agent_notes_search');
+  writeFileSync(readme, '清理笔记后的说明');
+  rmSync(path);
+  resolved.length = 0;
+  writer.result('apply_patch', { phase: 'commit', affectedPaths: [readme, path] });
+  assert.deepEqual(resolved.sort(), ['reader', 'sibling', 'writer']);
+  for (const live of [writer, reader, sibling]) {
+    assert.equal(live.tools.size, 0);
+    assert.doesNotMatch(live.section().text, /Note-Ref/);
+  }
+  assert.equal((await old.execute({}, { agent: reader.agent })).ok, false);
+  assert.equal(outside.section(), guide);
+  assert.equal(outside.tools.size, 0);
+});
+
+function markerPath(...parts) {
+  const dir = join(...parts);
+  mkdirSync(dir, { recursive: true });
+  return join(dir, 'SKILL.md');
+}
+
+const markerText = '---\nname: agent-notes\ndescription: decision notes\n---\n';
+
+test('同步技能：写入后只更新同仓规范，保留版本提示、查询工具、待发提醒和预算', async t => {
+  const { repo, src, other, open, resolved, note, source } = eventProject(t, {
+    pluginVersion: '0.0.1', sessions: { disabled: false }
+  });
+  const plan = buildSkillPlan(repo, { install: true });
+  const missing = join(plan.scriptsDir, 'verify-agent-note-tree.ts');
+  applyPlan(repo, plan.files.filter(f => f.path !== missing));
+  writeFileSync(markerPath(other, PROJECT_SKILL_REL), markerText);
+  const paths = [0, 1, 2, 3].map(i => {
+    note(`case-${i}`, `线索${i}`, '使用 `src/' + i + '.ts`。');
+    return source(i);
+  });
+  const writer = open('writer', src);
+  const reader = open('reader', repo);
+  const disabled = open('disabled', repo);
+  const outside = open('outside', other);
+  const original = writer.section(), peer = reader.section(), foreign = outside.section();
+  const tools = [...reader.tools.values()];
+  assert.match(original.text, /插件版本已更新/);
+  for (const section of [original, peer]) assert.match(section.text, /项目副本有 1 .*缺 1/);
+  assert.match((await writer.command('sync-skill')).text, /预览（未写入）：1/);
+  assert.equal(existsSync(missing), false);
+  assert.equal(writer.section(), original);
+  mkdirSync(missing);
+  assert.equal((await writer.command('sync-skill --yes')).kind, 'error');
+  assert.equal(reader.section(), peer);
+  assert.equal(writer.section(), original);
+  rmdirSync(missing);
+
+  assert.equal((await reader.search()).total, 4);
+  reader.read(paths[0]);
+  await flush();
+  assert.match(reader.messages[0], /线索0/);
+  resolved.length = 0;
+  reader.read(paths[1]);
+  assert.match((await writer.command('sync-skill --yes')).text, /已写入：1/);
+  assert.ok(existsSync(missing));
+  for (const site of [writer, reader]) {
+    assert.match(site.section().text, /Note-Ref/);
+    assert.doesNotMatch(site.section().text, /项目副本有/);
+  }
+  assert.match(writer.section().text, /插件版本已更新/);
+  assert.equal(outside.section(), foreign);
+  assert.equal(disabled.section(), undefined);
+  assert.equal(disabled.tools.size, 0);
+  assert.ok(!resolved.includes('outside') && !resolved.includes('disabled'));
+  assert.deepEqual([...reader.tools.values()], tools);
+  await flush();
+  assert.match(reader.messages[1], /线索1/);
+  const before = visits();
+  reader.read(paths[0]);
+  await flush();
+  assert.equal(visits(), before, '同步不清除同轮已查路径');
+  for (const path of paths.slice(2)) { reader.read(path); await flush(); }
+  assert.equal(reader.messages.length, 3, '同步前后共用三条上限');
+  assert.match(reader.messages[2], /线索2/);
+  const synced = reader.section();
+  assert.match((await writer.command('sync-skill --yes')).text, /一致，无需同步/);
+  assert.equal(reader.section(), synced);
+});
+
+test('同步技能：只剩保留的分叉时更新数量，单个会话刷新失败不影响其他会话', async t => {
+  const { repo, open } = eventProject(t);
+  const marker = markerPath(repo, PROJECT_SKILL_REL);
+  writeFileSync(marker, markerText);
+  const stale = open('stale', repo);
+  const original = stale.section();
+  const site = open('local', repo);
+  assert.match(site.section().text, /请先问用户是否更新/);
+  const prompt = stale.agent.ctx.systemPrompt;
+  const register = prompt.section;
+  prompt.section = section => {
+    if (section.name === original.name) throw new Error('该会话无法注册替代段');
+    return register(section);
+  };
+  const result = await site.command('sync-skill --yes');
+  prompt.section = register;
+  assert.equal(result.kind, 'success');
+  assert.match(result.text, /已写入/);
+  assert.match(result.text, /1 个会话的副本提示未能刷新/);
+  assert.match(result.text, /跳过并保留/);
+  assert.equal(stale.section(), original);
+  assert.equal(readFileSync(marker, 'utf8'), markerText);
+  const updated = site.section();
+  assert.match(updated.text, /项目副本有 1 .*改 1、缺 0.*手动核对/);
+  assert.doesNotMatch(updated.text, /请先问用户是否更新/);
+  await site.command('sync-skill --yes');
+  assert.equal(site.section(), updated);
+  assert.equal(stale.section(), original, '无实际写入不触发再次刷新');
+});
+
+test('项目技能：同名文档、无关技能和嵌套仓的标记不重扫父仓', t => {
+  const { repo, src, other, open, resolved, note } = eventProject(t);
+  note('first', '父仓已有笔记', '不应重扫。');
+  const nested = join(repo, 'nested');
+  mkdirSync(join(nested, '.git'), { recursive: true });
+  const app = open('app', repo);
+  const reader = open('reader', src);
+  const child = open('nested', nested);
+  const outside = open('outside', other);
+  assert.equal(reader.tools.size, 5);
+  assert.equal(child.tools.size, 0);
+  resolved.length = 0;
+  function write(live, path) {
+    const before = visits();
+    writeFileSync(path, markerText);
+    live.result('write', { path });
+    return { sessions: resolved.splice(0), visits: visits() - before };
+  }
+  assert.deepEqual({
+    docs: write(app, markerPath(repo, 'docs')),
+    unrelated: write(app, markerPath(repo, '.agents', 'skills', 'unrelated')),
+    nested: write(child, markerPath(nested, '.agents', 'skills', 'agent-notes'))
+  }, {
+    docs: { sessions: [], visits: 0 },
+    unrelated: { sessions: [], visits: 0 },
+    nested: { sessions: ['nested'], visits: 0 }
+  });
+  assert.match(child.section().text, /Note-Ref/);
+  assert.equal(child.tools.size, 5);
+  assert.equal(outside.tools.size, 0);
+});
+
+test('项目技能：根标记新增、跨目录移动与删除按新旧路径挂卸工具和规范', t => {
+  const { repo, src, open, resolved } = eventProject(t);
+  const lib = join(repo, 'lib');
+  const root = markerPath(repo, 'skills', 'agent-notes');
+  const local = markerPath(src, '.claude', 'skills', 'write-notes-like-deepseek');
+  const sibling = markerPath(lib, '.agents', 'skills', 'agent-notes');
+  const app = open('app', repo);
+  const peers = [app, open('src', src), open('lib', lib)];
+  const all = ['app', 'lib', 'src'];
+  function check(changed, active) {
+    assert.deepEqual(resolved.splice(0).sort(), changed);
+    for (const peer of peers) {
+      const full = active.includes(peer.agent.id);
+      assert.equal(peer.tools.size, full ? 5 : 0);
+      assert.equal(peer.section().text.includes('Note-Ref'), full);
+    }
+  }
+  check(all, []);
+  writeFileSync(root, markerText);
+  app.result('write', { path: root });
+  check(all, all);
+  renameSync(root, local);
+  app.result('apply_patch', { phase: 'commit', affectedPaths: [root, local] });
+  check(all, ['src']);
+  renameSync(local, sibling);
+  app.result('apply_patch', { phase: 'commit', affectedPaths: [local, sibling] });
+  check(['lib', 'src'], ['lib']);
+  rmSync(sibling);
+  app.result('apply_patch', { phase: 'commit', affectedPaths: [sibling] });
+  check(['lib'], []);
+});
+
+test('提醒合批：同轮只查一次，普通编辑不重扫，同项目笔记编辑和新一轮允许重查', async t => {
+  const { repo, src, open, event, resolved, note, source } = eventProject(t);
+  const path = note('one', '首篇', '没有关联');
+  const reader = open('reader', src);
+  const writer = open('writer', repo);
+  assert.equal((await reader.search()).total, 1);
+  const files = Array.from({ length: 25 }, (_, i) => source(i));
+  const before = visits();
+  for (const file of files) reader.read(file);
+  await flush();
+  assert.equal(visits() - before, 1, '一批 25 个文件只枚举一次笔记树');
+  assert.deepEqual(reader.messages, []);
+  resolved.length = 0;
+  writeFileSync(files[0], '改动源码');
+  reader.result('edit', { path: files[0] });
+  for (const file of files) reader.read(file);
+  await flush();
+  assert.equal(visits() - before, 1, '无关写入不能使检查缓存失效');
+  assert.deepEqual(resolved, []);
+  note('one', '首篇', '明确引用 `src/0.ts`');
+  writer.result('edit', { path });
+  reader.read(files[0]);
+  await flush();
+  assert.match(reader.messages[0], /首篇/);
+  note('two', '外部补充', '`src/0.ts`');
+  reader.read(files[0]);
+  await flush();
+  assert.equal(reader.messages.length, 1);
+  event('agent/inbox/inserted', { agent: reader.agent, message: { source: { kind: 'user' } } });
+  reader.read(files[0]);
+  await flush();
+  assert.match(reader.messages[1], /外部补充/);
+  assert.doesNotMatch(reader.messages[1], /首篇/);
+  note('three', '下一轮', '`src/0.ts`');
+  event('session/event', reader.session, { type: 'turn/start', data: { turn: 3 } });
+  reader.read(files[0]);
+  await flush();
+  assert.match(reader.messages[2], /下一轮/);
+  assert.doesNotMatch(reader.messages[2], /首篇|外部补充/);
+});
+
+test('提醒批次最多 128 个路径，连续 128 次未命中后同轮第 129 个仍能命中', async t => {
+  const { repo, open, note, source } = eventProject(t);
+  note('target', '命中目标', '`src/128.ts`');
+  const reader = open('reader', repo);
+  assert.equal((await reader.search()).total, 1);
+  const before = visits();
+  for (let i = 0; i < 129; i++) reader.read(source(i));
+  await flush();
+  assert.equal(reader.messages.length, 1);
+  assert.match(reader.messages[0], /命中目标/);
+  assert.equal(visits() - before, 2, '前 128 个与第 129 个分两批查');
+});
+
+test('同批跨文件按否决、替代和兼容性取前三条，Agent 独立，切回同目录也丢弃旧批次', async t => {
+  const { repo, other, open, event, note, source } = eventProject(t);
+  note('base', '一般决定', '`src/a.ts`、`src/b.ts`');
+  note('avoid', '曾经否决', '`src/a.ts`', 'rejected');
+  note('changed', '替代方案', '`src/b.ts`');
+  note('compat', '兼容性', '`src/c.ts`，正文不得注入');
+  const [a, b, c] = ['a', 'b', 'c'].map(source);
+  const main = open('main', repo);
+  const peer = open('peer', repo);
+  assert.equal((await main.search()).total, 4);
+  for (const file of [a, a, b, c]) main.read(file);
+  peer.read(a);
+  for (const cwd of [other, repo]) {
+    peer.session.header.cwd = cwd;
+    event('worktree/session-changed', peer.session);
+  }
+  peer.read(c);
+  await flush();
+  assert.equal(main.messages.length, 1);
+  assert.match(main.messages[0], /曾经否决.*替代方案.*兼容性/);
+  assert.equal(peer.messages.length, 1);
+  assert.match(peer.messages[0], /兼容性/);
+  assert.doesNotMatch(peer.messages[0], /曾经否决|替代方案/);
+  for (const text of [...main.messages, ...peer.messages]) {
+    assert.doesNotMatch(text, /一般决定|正文不得注入|源码内容|src[/]/);
+  }
+  event('session/event', main.session, { type: 'turn/start', data: { turn: 2 } });
+  main.read(a);
+  await flush();
+  assert.equal(main.messages.length, 1, '新一轮不重置每个 Agent 的三条上限');
 });

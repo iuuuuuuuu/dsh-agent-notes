@@ -116,16 +116,53 @@ test('ci-align: 注释里提到某个门禁不算数（必须仍报缺失）', (
   assert.match(result.out, /text:integrity/);
 });
 
-test('ci-align: range 型门禁的豁免必须带理由，且能被核对', () => {
+test('ci-align: 两个范围替代项和行为测试都要出现在主验证覆盖结果里', () => {
   /* `notes:coverage:last` 查 HEAD~1..HEAD，CI 用 event.before 更准 ——
-     所以它「不在 CI 里出现」是**有意的**。但这个豁免必须显式登记，
-     否则将来有人删掉 CI 那步时，本门禁不会知道少了东西。 */
+     用两条范围命令替代本地步骤，而不是永久免检。 */
   const result = verifyCiAlignment();
 
   assert.deepEqual(result.missing, [], '当前不得有缺失');
-  /* 豁免的键必须都有理由（非空字符串），否则是「随便豁免」。 */
-  const alternatives = verifyCiAlignment();
-  assert.ok(alternatives.steps.length >= 2, '本地链至少要有 range 型门禁才谈得上豁免');
+  assert.ok(result.steps.length >= 2, '本地链至少要有 range 型门禁才谈得上替代');
+  for (const step of ['npm test', 'notes:coverage:last', 'notes:supersession:last']) {
+    assert.ok(result.steps.includes(step) && result.ciHas.includes(step), `主验证应实际覆盖 ${step}`);
+  }
+});
+
+test('ci-align: 主验证的行为测试和两道范围检查不能删除或移到其他 job', () => {
+  const required = [
+    ['npm test', /^      - name: 行为测试\n        run: npm test\n/m],
+    ['notes:coverage:last', /^      - name: 笔记覆盖门禁\n[\s\S]*?^          fi\n/m],
+    ['notes:supersession:last', /^      - name: supersession 检查\n[\s\S]*?^          fi\n/m]
+  ];
+  for (const [name, pattern] of required) {
+    const [step] = REAL_WORKFLOW.match(pattern);
+    const removed = REAL_WORKFLOW.replace(step, '');
+    assert.notEqual(removed, REAL_WORKFLOW, `未删掉 ${name}`);
+    for (const mutated of [removed, removed + '\n' + step]) {
+      const result = check({ ...BOTH, 'verify.yml': mutated });
+      assert.equal(result.code, 1, `verify 缺少 ${name} 必须判红：\n${result.out}`);
+      assert.ok(result.out.includes(`verify.yml：${name}`), result.out);
+    }
+  }
+});
+
+test('ci-align: 两种范围都要实际执行，注释、打印命令或可跳过的测试不算', () => {
+  for (const [before, after, name] of [
+    ['run: npm test', 'run: npm test --if-present', 'npm test'],
+    ['run: npm test', 'run: echo npm test', 'npm test'],
+    ['node tools/notes-coverage.mjs --range "$NOTES_COVERAGE_BASE..HEAD"', 'npm run notes:coverage:last', 'notes:coverage:last'],
+    ['node tools/notes-supersession.mjs --range HEAD~1..HEAD', 'echo 已跳过 # $&', 'notes:supersession:last']
+  ]) {
+    const mutated = REAL_WORKFLOW.replace(before, after);
+    assert.notEqual(mutated, REAL_WORKFLOW, `构造没生效：${before}`);
+    const result = check({ ...BOTH, 'verify.yml': mutated });
+    assert.equal(result.code, 1, `应拒绝 ${after}：\n${result.out}`);
+    assert.ok(result.out.includes(`verify.yml：${name}`), result.out);
+  }
+  const valid = REAL_WORKFLOW.replace('run: npm test', 'run: |\n          npm test --reporter=dot # 详细报告');
+  assert.notEqual(valid, REAL_WORKFLOW);
+  const result = check({ ...BOTH, 'verify.yml': valid });
+  assert.equal(result.code, 0, result.out);
 });
 
 test('ci-align: 判据只认 run 行，不认注释与说明文字', () => {
@@ -171,8 +208,7 @@ test('ci-align: 多步 run 行（a && b）里的门禁也算数', () => {
 /* ═══════════════════════════════════════════════════════════════════════
  * 以下覆盖本轮新增的两类判据。
  *
- * 病根：`upstream-sync.yml` 里那道「合并后必须通过才允许提交」握
- * `contents: write`、push main、还 push tag —— 而本门禁原本只读 verify.yml，
+ * 病根：旧 `upstream-sync.yml` 会 push main 与 tag，门禁却只读 verify.yml ——
  * **删掉它整步，整条 check 链仍然 exit 0**。保护发布的那道门禁没人保护。
  * ═══════════════════════════════════════════════════════════════════════ */
 
@@ -186,32 +222,48 @@ test('ci-align: 两个 workflow 都必须被纳入判据（不只 verify.yml）'
     `应发现两个 workflow，实际 ${files.join(', ')}`);
 });
 
-test('ci-align: 删掉 upstream-sync 的发布门禁整步必须变红', () => {
-  /* ★ 本轮的核心缺陷形态。那一步直接决定「未经校验的上游内容会不会被推到
-     main」。删掉它，旧实现全绿。 */
+/* 变异必须命中真实源码，且红的是指定规则，不接受其它错误凑出的非零退出。 */
+function rejectSync(before, after, diagnostic) {
+  const mutated = REAL_SYNC.replace(before, () => after);
+  assert.notEqual(mutated, REAL_SYNC, `构造没生效：${before}`);
+  const result = check({ ...BOTH, 'upstream-sync.yml': mutated });
+  assert.equal(result.code, 1, `应拒绝改动 ${before} → ${after}：\n${result.out}`);
+  assert.match(result.out, /upstream-sync\.yml/);
+  assert.match(result.out, diagnostic);
+}
+
+test('ci-align: 删掉 upstream-sync 的同步候选门禁整步必须变红', () => {
+  /* 预览里有重复命令，不得把它们当成同步候选的门禁。 */
   const mutated = REAL_SYNC.replace(
-    /      - name: 门禁（合并后必须通过才允许提交）[\s\S]*?\n      - name: 提交并推送/,
-    '      - name: 提交并推送'
+    /      - name: 门禁（同步候选）[\s\S]*?\n(?=      - name: 生成并校验升版预览)/,
+    ''
   );
   assert.notEqual(mutated, REAL_SYNC, '构造没生效');
 
   const result = check({ ...BOTH, 'upstream-sync.yml': mutated });
-  assert.equal(result.code, 1, `删掉发布门禁必须变红：\n${result.out}`);
+  assert.equal(result.code, 1, `删掉同步门禁必须变红：\n${result.out}`);
   assert.match(result.out, /upstream-sync\.yml/);
 });
 
 test('ci-align: upstream-sync 的必需门禁逐一删都必须变红', () => {
-  /* 每删一道就少一道闸，而它握着写权限 —— 逐条钉死，不许有豁免把它蒙过去。 */
+  /* 原四道门禁，以及发版元数据和暂存区笔记检查，逐条删除后都必须红。 */
   const required = [
     '          npm run verify\n',
     '          npm test\n',
-    '          npm run gate:fault-injection\n'
+    '          npm run notes:gate\n',
+    '          npm run gate:fault-injection\n',
+    '          npm run release:check\n',
+    '          npm run notices:check\n',
+    '          npm run notes:coverage -- --message-file "$RUNNER_TEMP/upstream-sync-candidate/COMMIT_EDITMSG"\n',
+    '          npm run notes:supersession\n'
   ];
   for (const line of required) {
     const mutated = REAL_SYNC.replace(line, '');
     assert.notEqual(mutated, REAL_SYNC, `构造没生效：${line.trim()}`);
     const result = check({ ...BOTH, 'upstream-sync.yml': mutated });
     assert.equal(result.code, 1, `删掉 ${line.trim()} 必须变红：\n${result.out}`);
+    const script = line.trim().replace(/^npm run /, '').split(' -- ')[0];
+    assert.ok(result.out.includes(`upstream-sync.yml：${script}`), result.out);
   }
 });
 
@@ -227,20 +279,55 @@ test('ci-align: 把 upstream-sync 的四步整体换成 true 必须变红', () =
   assert.equal(result.code, 1, `把门禁换成 true 必须变红：\n${result.out}`);
 });
 
-test('ci-align: 发布门禁被移到 git push 之后必须变红', () => {
-  /* 门禁排在发布之后就毫无意义 —— 它已经拦不住任何东西了。 */
+test('ci-align: 门禁被移到工件上传之后必须变红', () => {
   const gate = REAL_SYNC.match(
-    /      - name: 门禁（合并后必须通过才允许提交）[\s\S]*?\n(?=      - name: 提交并推送)/
+    /      - name: 门禁（同步候选）[\s\S]*?\n(?=      - name: 生成并校验升版预览)/
   )[0];
-  const mutated = REAL_SYNC
-    .replace(gate, '')
-    .replace(/(      - name: 提交并推送[\s\S]*?\n\n)/, `$1${gate}\n`);
+  const mutated = REAL_SYNC.replace(gate, '') + '\n' + gate;
   assert.notEqual(mutated, REAL_SYNC, '构造没生效');
-  assert.ok(mutated.indexOf('git commit') < mutated.indexOf('npm run verify'),
-    '构造应把门禁移到 commit 之后');
-
+  assert.ok(mutated.indexOf('actions/upload-artifact@') < mutated.indexOf('npm run notes:gate'),
+    '构造应把同步候选门禁移到上传之后');
   const result = check({ ...BOTH, 'upstream-sync.yml': mutated });
-  assert.equal(result.code, 1, `门禁排在发布之后必须变红：\n${result.out}`);
+  assert.equal(result.code, 1, `门禁排在上传之后必须变红：\n${result.out}`);
+  assert.match(result.out, /gates-before-upload/);
+});
+
+test('ci-align: 即使原门禁仍在且有漂移条件，也禁止提交、推送、打标签或发布', () => {
+  for (const command of ['git commit -m sync', 'git push origin main', 'git tag v1.0.0', 'npm publish', 'gh pr create', 'gh release create']) {
+    for (const anchor of ['npm run verify', 'npm run doc:budget']) {
+      rejectSync(anchor, `${command}\n          ${anchor}`, /no-automatic-publish/);
+    }
+  }
+});
+
+test('ci-align: 不得跳过真实漂移检测、生成、暂存区校验或审查指南', () => {
+  for (const [before, after] of [
+    ["github.ref == 'refs/heads/main'", 'true'],
+    ['node tools/sync-upstream.mjs --auto', 'true'],
+    ['--untracked-files=all', '--untracked-files=no'],
+    ['      - uses: actions/setup-node', '      - run: npm ci\n      - uses: actions/setup-node'],
+    ["if: steps.sync.outputs.changed == 'true'", 'if: always()'],
+    ['npm ci', 'true'],
+    ['npm run notices\n', 'true\n'],
+    ['node tools/prepare-upstream.mjs sync', 'true'],
+    ['npm test', 'npm test --if-present'],
+    ['npm run verify', 'npm run verify || true'],
+    ['npm run notes:supersession', 'npm run notes:supersession:last'],
+    ['--message-file "$RUNNER_TEMP/upstream-sync-candidate/COMMIT_EDITMSG"', '--range HEAD~1..HEAD'],
+    ['node tools/prepare-upstream.mjs preview', 'true'],
+    ['actions/upload-artifact@', 'actions/other@'],
+    ['if-no-files-found: error', 'if-no-files-found: warn'],
+    ['upstream-sync-candidate/REVIEW.md', 'upstream-sync-candidate/other.md'],
+    ['GITHUB_STEP_SUMMARY', 'other']
+  ]) rejectSync(before, after, /gates-before-upload/);
+});
+
+test('ci-align: 不能拿同步门禁替代预览门禁，也不允许失败后依然上传', () => {
+  const preview = REAL_SYNC.slice(REAL_SYNC.indexOf('node tools/prepare-upstream.mjs preview'));
+  for (const command of ['npm run verify', 'npm run notices:check', 'npm run release:check']) {
+    rejectSync(preview, preview.replace(command, 'true'), /gates-before-upload/);
+  }
+  rejectSync(preview, preview.replace("if: steps.sync.outputs.changed == 'true'", 'if: always()'), /gates-before-upload/);
 });
 
 test('ci-align: verify.yml 的四条安全属性逐一删都必须变红', () => {
@@ -292,8 +379,8 @@ test('ci-align: `npm test --if-present` 不算门禁（实测漏过的漏洞）'
   /* 这是我自己独立验出来的漏洞：把 upstream-sync 的 `npm test` 改成
      `npm test --if-present`，本检查仍报「齐全」exit 0。
 
-     而那一步后面就是 `git push main` + `git push origin <tag>` ——
-     **测试完全不跑也能发布**。
+     旧流程那一步后面就是 `git push main` 与 `git push origin <tag>`，
+     未经测试也能发布；只读候选同样不能继承它。
 
      `--if-present` 的语义恰恰是「脚本不存在就跳过」，即**没有这道门禁**。
      根因是正则匹配了字面量（`npm test(` + 空格）而没匹配语义。 */
@@ -362,8 +449,7 @@ test('ci-align: 任何一步加 continue-on-error 必须变红（门禁不许被
 });
 
 test('ci-align: upstream-sync 里的 continue-on-error 同样必须变红', () => {
-  /* 那个 workflow 有 contents: write 且会 push main/tag —— 静默降级一道门禁
-     的代价比 verify.yml 更大，所以两个文件都要判。 */
+  /* 失败后仍上传会让未经验证的补丁被当成受审候选，故两个 workflow 均不允许降级。 */
   const mutated = REAL_SYNC.replace(
     '        run: |\n          npm run verify',
     '        continue-on-error: true\n        run: |\n          npm run verify'
@@ -461,37 +547,38 @@ test('ci-align: verify.yml 按 pull_request 收窄的取消写法必须通过', 
 });
 
 test('ci-align: 任一 checkout 缺 persist-credentials: false 必须变红', () => {
-  /* verify.yml 里有**两处** checkout（verify job 与 upstream-drift job）。
-     判据必须逐处查 —— 只查文件里「有没有出现过」会漏掉「一处关一处没关」。 */
-  const mutated = REAL_WORKFLOW.replace(
-    '          persist-credentials: false',
-    '          # persist-credentials: false'
-  );
-  assert.notEqual(mutated, REAL_WORKFLOW, '构造没生效');
-
-  const result = check({ ...BOTH, 'verify.yml': mutated });
-  assert.equal(result.code, 1, `少一处就必须变红：\\n${result.out}`);
-  assert.match(result.out, /no-persisted-credentials/);
+  /* verify、host-evidence、upstream-drift 分别变异，不能让其它两处蒙混过去。 */
+  const lines = [...REAL_WORKFLOW.matchAll(/^ +persist-credentials: false$/gm)];
+  assert.ok(lines.length >= 3, '三个 job 都需只读检出');
+  for (const { index } of lines) {
+    const mutated = REAL_WORKFLOW.slice(0, index) + '#' + REAL_WORKFLOW.slice(index);
+    assert.notEqual(mutated, REAL_WORKFLOW, '构造没生效');
+    const result = check({ ...BOTH, 'verify.yml': mutated });
+    assert.equal(result.code, 1, `少一处就必须变红：\n${result.out}`);
+    assert.match(result.out, /no-persisted-credentials/);
+  }
 });
 
-test('ci-align: upstream-sync 必须保留凭据（照抄上游的 false 会让发布失败）', () => {
-  /* 反向判据：发布 job 靠这份凭据 push main 与 push tag。
-     上游 A 的只读 workflow 用 persist-credentials: false，
-     照抄到发布 job 上会让发布静默失败 —— 这就是「照抄」要有的判据。 */
-  const mutated = REAL_SYNC.replace(
-    '          token: ${{ secrets.GITHUB_TOKEN }}',
-    '          token: ${{ secrets.GITHUB_TOKEN }}\n          persist-credentials: false'
-  );
-  assert.notEqual(mutated, REAL_SYNC, '构造没生效');
+test('ci-align: upstream-sync 改为只读后，保留凭据、显式传令牌或浅检出都必须拒绝', () => {
+  const key = '          persist-credentials: false';
+  for (const altered of [
+    '', '          persist-credentials: true',
+    key + '\n          token: ${{ secrets.GITHUB_TOKEN }}',
+    key + '\n          token: ${{ github.token }}',
+    key + '\n      - uses: actions/checkout@v4'
+  ]) rejectSync(key, altered, /no-persisted-credentials/);
+  rejectSync('fetch-depth: 0', 'fetch-depth: 1', /no-persisted-credentials/);
+  rejectSync('fetch-depth: 0', 'fetch-depth: 0\n          ref: other-branch', /no-persisted-credentials/);
+});
 
-  const result = check({ ...BOTH, 'upstream-sync.yml': mutated });
-  assert.equal(result.code, 1, `发布 job 关掉凭据必须变红：\\n${result.out}`);
-  assert.match(result.out, /keeps-credentials-for-push/);
+test('ci-align: 同步只认唯一顶层 contents: read，不得扩大或在 job 重设权限', () => {
+  rejectSync('contents: read', 'contents: write', /read-only-permissions/);
+  rejectSync('contents: read', 'contents: read\n  pull-requests: write', /read-only-permissions/);
+  rejectSync('  sync:', '  sync:\n    permissions: write-all', /read-only-permissions/);
 });
 
 test('ci-align: upstream-sync 的 cancel-in-progress 必须为 false', () => {
-  /* 那个 job 会 push main 与 push tag。中途取消会留下半推状态
-     （tag 推了 main 没推，或反过来）—— 发布状态是撕裂的。 */
+  /* 避免另一轮同步取消正在校验的候选。 */
   const mutated = REAL_SYNC.replace(
     '  cancel-in-progress: false',
     '  cancel-in-progress: true'
@@ -499,8 +586,8 @@ test('ci-align: upstream-sync 的 cancel-in-progress 必须为 false', () => {
   assert.notEqual(mutated, REAL_SYNC, '构造没生效');
 
   const result = check({ ...BOTH, 'upstream-sync.yml': mutated });
-  assert.equal(result.code, 1, `发布 job 可取消必须变红：\\n${result.out}`);
-  assert.match(result.out, /never-cancels-a-push/);
+  assert.equal(result.code, 1, `同步候选可取消必须变红：\n${result.out}`);
+  assert.match(result.out, /never-cancels-a-candidate/);
 });
 
 test('ci-align: continue-on-error 的等价写法都要被拦（True / "true" / 行尾注释）', () => {

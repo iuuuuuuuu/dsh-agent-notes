@@ -19,14 +19,46 @@
 
 ## 安装
 
-在 DSH 的插件管理中添加本地仓库目录，或使用以下 GitHub 来源：
+新装插件可能立即启用。默认在加载时联网检查内置技能，有差异时可写入 `skills/agent-notes/`。
+**本地目录以 `link:` 链接，更新会直接改动源码目录**。如需从首次加载起禁用自动更新，请在添加前设置以下覆盖。
+
+### 可选：关闭内置技能自动更新
+
+本插件未提供 `Config` 配置表单。先备份当前 profile 的 `cordis.patch.yml`（在 DSH 启动的 shell 中用
+`DSH_PROFILE_DIR` 定位），按插件行 `id` 覆盖，不用 `insert`，也不改插件包里的同名文件。
+下例是列表中的一个条目。若原列表为空，用它替换 `[]`；否则保留其他条目：
+
+```yaml
+- id: agent-notes
+  config:
+    autoUpdate: false
+```
+
+若已有该行的覆盖，修改原条目；`config` 整体替换，不深合并，须列出要保留的所有键。
+组合包尚未启用时，DSH 可能警告找不到该行。启用后再验证；`DSH_HOME` 下的覆盖和 `--patch` 优先级更高。
+
+### 添加并验证
+
+**本地目录**：添加前，在插件仓库根目录（不是目标项目或 profile）用 Node.js ≥ 22.19 和 npm 运行：
+
+```sh
+npm ci --omit=dev
+```
+
+开发或测试请改用 `npm ci`，两者都会重建 `node_modules`。DSH 直接使用链接目录自己的依赖。
+在「插件 → 添加插件」中选择该目录，或跳过本地准备，改用 **GitHub 来源**：
 
 ```
 github:iuuuuuuuu/dsh-agent-notes
 ```
 
-确认启用的包名是 `@iuuuuuuuu/agent-notes`。按宿主提示重启后，在会话中执行
-`/agent-notes status` 确认注册及目标仓库；无需手改 profile。
+1. 确认组合包 `@iuuuuuuuu/agent-notes` 和插件行 `agent-notes` 已启用。支持热重载时等配置生效；
+   无热重载或宿主提示需要重启时，重启该宿主。
+2. 在有未归档笔记的本地项目新建会话，执行 `/agent-notes status` 核对笔记根。
+   若已禁用自动更新，应显示「内置技能自动更新：关」，或用 `agent_notes_status` 核对 `autoUpdate: false`。
+3. **状态正常不代表查询依赖齐全。** 在启用笔记的会话中，让智能体调用 `agent_notes_search` 查已知笔记。
+   例如在本插件的源码仓库传 `{"query":"note-knowledge"}`，应返回 `ok: true` 且 `items` 含 `2026-12-31-note-knowledge.md`。
+   再用该条 `id` 调用 `agent_notes_read`，指定 `section: "decision"`，应读到决策正文。
 
 ## 用起来
 
@@ -45,6 +77,7 @@ github:iuuuuuuuu/dsh-agent-notes
 默认 `mode: auto`：当前项目已有独立笔记或配套技能时注入简版规范，其他会话只给一句引导。
 `always` 始终启用，`off` 不注入。未指定模式时，旧 `enabled: true/false` 分别对应始终启用和关闭。
 会话 `on/off` 优先于全局设置，再看插件配置。`reset` 恢复跟随全局，`reset --global` 恢复插件配置。
+命令写入失败不会改变会话开关。全局状态显示当前落盘值，不逐条回放并发命令。
 用 `/agent-notes help` 查看命令；无需输入区按钮。
 
 ```
@@ -60,6 +93,8 @@ github:iuuuuuuuu/dsh-agent-notes
 ### 笔记看板：来源与刷新
 
 对话区和侧栏都复用内置看板。搜索、筛选或点击正文链接可打开原笔记。
+普通行内链接支持查询串、文件名中的单层成对括号和百分号编码。文件名含空格时，建议把空格写成 `%20`，不用尖括号包住路径。
+`.zh.md` 译文不单独列出，链接指向主篇。重置清单会清除全局搜索词，保留避坑智库内的筛选。
 同路径优先当前工作树，抽屉区分同内容副本与不同版本，并列出来源。只有当前工作树的
 默认根提供代码注释复制。空项目不会恢复浏览器记住的其他目录或载入样例。
 
@@ -73,13 +108,15 @@ github:iuuuuuuuu/dsh-agent-notes
 本地项目在自动识别生效或显式开启后提供五个只读工具：
 
 - `agent_notes_search` 按空格分词（`query`），可按 `lifecycle`、`cls` 筛选。默认不查归档。
-- `agent_notes_read` 使用结果 `id` 读全文或 `section` 小节，如 `decision`。
+- `agent_notes_read` 按检索结果的 `id` 读全文，可用 `section` 指定小节（如 `decision`）。每页只加载该篇，保留小节首行缩进。
 - `agent_notes_related` 按仓库相对路径 `files` 找历史决策，完整路径比主题词优先。
 - `agent_notes_assess` 接收 `query` 和 `files`，建议新建、更新、引用或免写，列前三条证据。并行时子任务交回依据，主控统一判断归属。
 - `agent_notes_health` 列出疑似重复、已满 90 天的提案、缺失源码、空模板、替代和冲突线索，仅供人工核对。
 
 列表和正文可传 `offset`、`limit`，分别按条、字符分页。关联和评估省略 `files` 时读取 Git 暂存、
 未暂存和未跟踪路径；非 Git 项目或超过 128 个文件时请显式分批传入。不会自动落笔、归档或改动门禁。
+
+正文可并列引用 `src/入口.ts` 和 `lib/core.ts`。文件名含空格或分界不清时，请用行内代码或 Markdown 链接。
 
 成功读取项目源码后，插件只为明确的路径引用提供历史线索，优先否决、替代和兼容性决定。
 每个活跃会话最多三条，只通过宿主收件箱传标识和标题，不发送源码或笔记正文。
@@ -92,11 +129,15 @@ github:iuuuuuuuu/dsh-agent-notes
 `agent_notes_gate` 可显式传入 `cwd`。没有可信工作目录时不会使用宿主进程目录，
 远程会话不在本机执行。
 
+`notesRoot` 优先于环境变量 `AGENT_NOTE_ROOT`。相对目录从项目根算，非 Git 项目从选定目录算。
+指定后看板只读这一个目录。旧位置的笔记不会自动迁移；跨项目共用目录请写绝对路径。
+独立项目请同步更新 `tools/verify-notes.mjs`。即使通过 `DSH_AGENT_NOTES_LIB` 加载旧库，新入口也会先按项目根解析相对目录。
+
 ### 目标仓库不必是 Node 项目
 
-笔记是 Markdown，校验只认目录、文件名、必备小节与封印，不认语言 —— 任意技术栈的仓库都能用。
-脚本由插件自己的 `node`（`process.execPath`）执行，**不查 PATH**，目标机器没装 Node 也能验。
-边界：仓库内那份 `scripts/*.ts` 是给它自己的 CI 用的，仍需 Node；插件不往你的仓库装依赖。
+笔记是 Markdown，目标仓库不必用 Node.js。插件门禁由宿主运行时（`process.execPath`）执行，
+不在目标项目装依赖，也不从 `PATH` 查找 Node。上面的依赖准备只针对本地链接的**插件目录**。
+在目标仓库自己的 CI 里直接运行 `scripts/*.ts` 仍需 Node。
 
 ### 零篇笔记不算通过
 
@@ -138,6 +179,10 @@ npm run notes:supersession
 ```
 
 第一项检查非空笔记树、格式与归档。后两项检查暂存区的变更覆盖和新增笔记关系。
+`--range` 下，覆盖按每次提交当时的源码、配置和 `Note-Ref` 检查，不能用后来的笔记补早期缺项。
+配置 `noteDirs` 可指定多个笔记目录；覆盖检查若显式传 `--config`，以指定文件为准。
+默认根下的目录说明、规定位置的指引和 `.zh.md` 译文都不能作为同批决策或 `Note-Ref` 的目标。
+关联检查按同一快照的主篇核对译文链接。目录门禁检查链接写明的文件：去掉查询串和锚点，路径解码一次；指向译文时须有译文。
 普通项目文档、自引用不等于另一篇决策；确实独立才写 `Independent: <原因>`。
 其他项目应在自己的 CI 配置这些检查，不要把仅校验已有文件的上游脚本当作非空检查。
 
@@ -147,9 +192,9 @@ npm run notes:supersession
 
 ```sh
 npm run sync:latest                     # 与上游默认分支逐文件比对，判断是否落后
-node tools/sync-upstream.mjs --auto      # 查上游 HEAD 并合并到它（CI 用，隐含 --yes）
-node tools/sync-upstream.mjs --check    # 只比对钉死的那个 ref，零写入
-node tools/sync-upstream.mjs            # 展示逐文件 diff 摘要，需要 --yes 才落盘
+node tools/sync-upstream.mjs --auto     # 解析上游 HEAD 并更新当前副本（隐含 --yes）
+node tools/sync-upstream.mjs --check    # 只比对固定提交，零写入
+node tools/sync-upstream.mjs            # 展示差异；内容一致时也可能更新清单
 node tools/sync-upstream.mjs --yes      # 真的覆盖内置副本并记录清单
 node tools/sync-upstream.mjs --ref <branch|commit>   # 换 ref
 ```
@@ -158,20 +203,12 @@ node tools/sync-upstream.mjs --ref <branch|commit>   # 换 ref
 
 | 命令 | 回答的问题 | 会变红吗 |
 |---|---|---|
-| `--check` | 内置副本与**钉住的那个 commit** 是否逐字相同 | **几乎永远绿** —— ref 就是上次同步时的 commit |
-| `--latest` | 内置副本与**上游默认分支**是否一致 | 会：落后即退出码 1 |
+| `--check` | 本地副本是否与固定提交中的受管文件一致 | 文件缺失或内容不符会失败；不检查上游后续提交 |
+| `--latest` | 上游默认分支的已登记文件是否仍匹配本地清单摘要 | 已登记文件变更或缺失会失败；不发现新路径 |
 
-`--check` 单独用时是一条**恒绿的门禁**：它存在、每次都过、不验证任何东西。
-真正该问的是「上游有没有新提交」，那只能拿本地清单去和上游分支逐文件比。
-`--latest` 就是干这个的，`.github/workflows/verify.yml` 会在每次 push、
-PR 和每日定时任务里跑它。
-
-退出码语义：`0` 一致，`1` 已落后（真红），`2` 无法核对（网络/限流）。
-**`2` 也让 job 变红** —— 否则「查不到」会被当成「没问题」。
-
-**为什么默认钉 commit 而不是 `main`**：jsDelivr 对分支名的**清单缓存**实测会滞后——锚 `@main` 会拿到重构前的旧目录结构，导致路径枚举失败。但它的**文件读取**是准的（已验证同一文件逐字相同），所以 `--latest` 走「按本地清单逐个取文件内容比对」，不依赖远端枚举。
-
-**为什么不用 GitHub API 查 HEAD**：实测未认证请求 60 次/小时就 403（rate limit exceeded），CI 里天天跑必然撞墙。
+两者都要联网。`verify.yml` 在推送到 `main`、PR、每日定时和手动触发时运行 `sync:latest`。
+它逐个获取清单中的文件，避免依赖可能滞后的 jsDelivr 分支目录缓存。
+`--latest` 退出码：`0` 一致，`1` 有差异，`2` 无法核对。非零均判失败。
 
 合并后必须重跑：
 
@@ -184,6 +221,11 @@ node --test tools/*.test.mjs && node tools/fault-injection.mjs
 `/agent-notes sync-skill` 预览项目配套，确认后才用 `--yes` 写入。项目副本由项目维护，
 不会随内置技能更新；两种配套入口保留执行期修正，跳过未知本地修改、额外文件及插件版本标记。
 遇到冲突需核对差异并手动合并，不能仅凭文件不同就判为旧版。
+同一上游原文生成的完整上一版格式脚本可以升级。命令写入后，同一工作树内已启用完整规范的会话会刷新副本提示。
+
+项目同步、安装配套和维护者合并上游均先备齐整批内容，再逐项写入。合并时正文、摘要清单和来源记录同批处理。
+新增文件要求文件系统支持硬链接。写入失败会尝试恢复；
+若恢复也失败，先按提示核对备份和现场再重试。各文件逐项生效，不保证断电恢复。
 
 #### 核对项目实际使用的脚本
 
@@ -191,14 +233,18 @@ node --test tools/*.test.mjs && node tools/fault-injection.mjs
 node tools/configure-notes-gate.mjs --root <项目目录> --dry-run
 ```
 
-配套工具沿用项目现有布局，包括旧式 `.agents/notes-scripts/`。同步后在该项目运行自己的 CI 入口验证。
+配套工具沿用项目现有布局，包括旧式 `.agents/notes-scripts/`。直接运行项目脚本的仓库需同步配套，使用独立门禁库的也要更新该库，再运行项目自己的 CI 验证。
+显式加 `--with-tools` 要求分发覆盖和关联两份脚本。安装包内缺任一份时退出 2，不更改目标项目。
 
 ### 内置技能的后台更新
 
-默认启动时异步检查，插件配置 `autoUpdate: false` 可禁用自动联网。`/agent-notes status`
-显示开关与本次加载以来最近结果。显式 `check-update` 仍会联网核验，但不改任何副本。
+插件加载时默认异步检查，关闭方式见「安装」。`/agent-notes off` 不控制更新。
+`/agent-notes status` 显示开关和本次加载以来的最近结果；即使已关闭自动更新，显式执行
+`/agent-notes check-update` 仍会联网核验，但不改任何副本。
 
 只用本仓 `main` 发现版本；用同一发布标签的版本、清单和摘要核对本地文件。
+自动更新和 `check-update` 还会检查发布脚本与本机补丁是否兼容。若提示「补丁未命中」，
+旧文件和版本标记不变，请升级插件后重试。
 标签未就绪、版本回退、下载或校验失败均不安装。有差异才下载整批，验证后只写变化项，
 最后更新标记并通知宿主刷新技能。写失败逆序恢复；若恢复失败，检查技能目录旁
 `.an-skill-update-*` 内保留的备份。这不是跨文件原子切换，也不保证断电恢复。
@@ -220,38 +266,23 @@ node tools/configure-notes-gate.mjs --root <项目目录> --dry-run
 
 ### 版本号
 
-市场、官方插件源、第三方靠**版本号**判断有没有更新 —— 内容变了但版本号不动，
-对它们来说等于没更新。所以：
+插件包更新靠版本号识别，内置技能即使版本相同也会核对文件摘要。
+`node tools/bump-version.mjs [patch|minor|major]` 只更新包和锁文件中的版本号；正式发版前仍须核对日期与日志。
+`Unreleased` 如有则唯一置顶且不带日期。第一段已发布版本必须和包及锁文件一致。
 
-- 自动合并上游后会 `minor` 递增（`0.2.0` → `0.3.0`）并打 `vX.Y.Z` tag；
-- 手动发布用 `node tools/bump-version.mjs [patch|minor|major]`；
-- 自动检查即使版本相同也核对文件摘要，不再只信本地标记。
+### 上游同步须经评审
 
-### 上游会自动合并进来（不再需要手动跑）
+`.github/workflows/upstream-sync.yml` 只有仓库读取权限，仅在 `main` 上生成候选（每日定时或手动触发）。
+它用 `git ls-remote` 确定上游提交，并检查本地副本与清单。无变化时不生成候选；
+有变化且门禁通过后，维护者可下载 `upstream-sync-candidate` 工件：
 
-`.github/workflows/upstream-sync.yml` 每天定时（也可手动触发）执行：
+1. 按 `REVIEW.md` 从指定的 `main` 基线创建工作分支；基线已变则重新生成候选。
+2. 审查并只应用 `sync.patch`（含 `Unreleased` 记录）。保留 `COMMIT_EDITMSG` 中的 `Note-Ref`，
+   获准后推送工作分支并发起 PR，待评审和 `verify` 通过后合并。
+3. `release-preview.patch` 只是基于同步补丁的升版预览增量，**不进该 PR**。发版须另行授权。
 
-1. `git ls-remote` 查上游分支的真实 HEAD；
-2. 与 `tools/upstream-manifest.json` 记录的 `ref` 比较 —— **相同还不够**，
-   还会逐文件校验本地内容与摘要是否一致（ref 只记录上次同步的目标，
-   本地文件仍可能被改过）；有出入一样走合并；
-3. 逐文件拉取并覆盖，更新清单；
-4. **跑完 verify / notes:gate / test / fault-injection 才允许提交**；
-5. 用 `github-actions[bot]` 身份提交并 push。
-
-所以完整链路是：
-
-```
-原始上游 --(GitHub Action，每日)--> 本仓库 --(插件启动时异步)--> 用户机器
-```
-
-两段都不再需要人记得。任何一段失败都会让 job 变红，不会静默跳过。
-
-**为什么用 `git ls-remote` 而不是 GitHub API**：未认证请求 60 次/小时就 403，
-定时任务天天跑必撞墙。git 协议没这个限制。
-
-**为什么拿到 commit 而不直接锚分支名**：jsDelivr 对分支名的清单缓存会滞后，
-锚 commit 才能拿到该次提交的真实树。
+工作流不会自动推送、开 PR、合入、打标签或发布。插件启动时核验的是发布标签中的技能，不是候选补丁。
+同一固定提交少列了已登记的文件时，检查失败。上游确有删除或改名时，请先人工核对、处置本地旧文件，再同步到新提交。
 
 ### 副本更新后，模型什么时候看到新规则
 
@@ -269,11 +300,11 @@ node tools/configure-notes-gate.mjs --root <项目目录> --dry-run
 ```sh
 npm test                       # 行为测试（真跑子进程、真写文件）
 npm run gate:fault-injection   # 证明门禁会红，而不是恒绿
-npm run verify                 # 包自检：清单 / patch / 零依赖 / 双语文档与徽标 / vendored 与上游哈希
-npm run sync:check             # 上游是否已漂移：副本与钉住 ref 是否逐字相同（会真变红）
-npm run evidence               # 真实 DSH 服务：技能、命令、作用域、提示和工具执行；隔离会话样本
-npm run check                  # 全部纯本地门禁串跑（提交后跑这个）
-npm run check:full             # check + evidence（需本机 DSH）
+npm run verify                 # 包自检：清单 / patch / 零 @deepseek-ai 依赖 / 双语文档与徽标 / vendored 哈希
+npm run sync:check             # 联网核对固定提交，不检查上游新提交
+npm run evidence               # 隔离会话下的真实 DSH 服务：含原生工具调用和程序调用
+npm run check                  # 项目门禁，不含实机证据，无需 DSH（提交后跑）
+npm run check:full             # check + evidence（Node 24、DSH 宿主服务）
 npm run hooks:install          # 装 commit-msg 钩子：每个 clone 跑一次，此后漏写笔记会被当场拦下
 npm run archive:note -- <路径> # 归档并封印（哈希由脚本算，勿手改 manifest）
 npm run doc:budget             # 文档字数预算（超了会红，提示压缩而非扩预算）
@@ -283,23 +314,23 @@ npm run doc:budget             # 文档字数预算（超了会红，提示压�
 
 其中 `hooks:install` 值得单独说一句：它把「该写笔记而没写」这道检查挂到本地 `commit-msg` 上，当场给出反馈。但钩子能被 `git commit --no-verify` 绕过，**CI 那一道才是权威的**——两道都要在。
 
-> `npm run evidence` 与集成测试需要找到 DSH 安装位置。会自动探测 `$DSH_HOME`、`~/.dsh` 及其各 profile 的 `node_modules`；桌面端内置安装等非标准位置请显式指定：
+> `npm run evidence` 使用 Node 24，要求完整的 DSH 原生工具调用和程序调用服务。
+> CI 保留 Node 22 主验证，另在 Node 24 上分别为 `latest`、`alpha` 隔离安装所需宿主服务并验收。
+> 若自动探测不到安装，设置 `DSH_DIST` 指向 Node 可读取的服务依赖目录或 DSH CLI 入口，例如：
 >
 > ```sh
 > DSH_DIST=/path/to/dsh/lib/bin.js npm run evidence
 > ```
 >
-> 探测不到时 `evidence` **明确失败（退出码 2）**，不假装通过；集成测试则降级为同契约承接器，并在输出里标注实际用的是哪种模式。
+> 未找到 DSH 时，`evidence` 退出码为 `2`；集成测试的替代实现不算实机证据。
 
 ## 设计约束（为什么零 `@deepseek-ai` 依赖）
 
-本插件**不 import 任何 `@deepseek-ai/*`**：profile 的 `node_modules` 里 `@deepseek-ai` 只解析到 `cosmokit`/`schemastery`，插件运行时拿不到 DSH 的类型包。因此：
+插件不引入 `@deepseek-ai/*`，不假定当前 profile 能解析宿主内部包。
+宿主 API 按能力使用，缺失的可选服务不启用；工具用普通 `ToolDefinition` 对象注册。
 
-- 宿主 API 全部按**鸭子类型**使用（`ctx.skills` / `ctx.tools` / `ctx.commands` / `ctx.systemPrompt` / `ctx.agents`），缺失时降级关闭而不是崩；
-- `lib/` 下只用 node 内建模块（浏览器半边与宿主半边都是）；
-- 工具用**裸对象**注册（DSH 接受原始 `ToolDefinition`，MCP 工具就这么进来）。
-
-`lib/` 禁止引入 `@deepseek-ai/*`；已有依赖 `mdast-util-from-markdown` 用于校验脚本和按需加载的笔记查询。
+`mdast-util-from-markdown` 是插件的**运行时依赖**，
+校验工具和按需加载的笔记查询用它解析 Markdown。
 
 ## 组件
 
@@ -320,7 +351,7 @@ npm run doc:budget             # 文档字数预算（超了会红，提示压�
 ## 已知限制
 
 - **看板模板引 Google Fonts 外链**，离线环境下会退化到系统字体；功能不受影响。
-- 上游内容同步依赖 jsDelivr 可访问；不可达时 `sync` 会明确失败而不是静默跳过。
+- 固定提交可在目录或正文请求中断时从另一来源核对同一提交。检查依赖网络，不能用本地清单代替远端；分支不换源。
 - DSH 处于 developer preview，宿主 API 若变更需跟随。
 - 仅在宿主通知永久删除时清理会话覆盖。归档、关闭会话或漏收通知不会清理。
 - 宿主仓库的 CI 接入需自行配置；插件不代为修改仓库。

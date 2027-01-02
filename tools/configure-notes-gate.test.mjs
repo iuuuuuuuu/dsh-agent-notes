@@ -10,12 +10,13 @@
  */
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import fs, { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 
 import { buildPlan, resolveLayout } from './configure-notes-gate.mjs';
+import { applyPlan } from '../lib/skill-plan.js';
 import { inspectProjectSkillCopy, syncProjectSkillCopy } from '../lib/project-skill.js';
 
 const ROOT = join(import.meta.dirname, '..');
@@ -230,6 +231,67 @@ test('force 拆成两类：--force-vendored 不会碰与当前版本不同的工
   }
 });
 
+function toolsProject(t) {
+  const dir = fixture();
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const tools = join(dir, 'tools');
+  mkdirSync(tools);
+  const first = join(tools, 'notes-coverage.mjs');
+  const last = join(tools, 'notes-supersession.mjs');
+  writeFileSync(first, '原覆盖检查');
+  return { dir, tools, first, last };
+}
+
+test('安装工具：提交前复查旧内容，保留计划外修改并撤回前面的安装', t => {
+  const { dir, first, last } = toolsProject(t);
+  writeFileSync(last, '旧检查');
+  fs.chmodSync(first, 0o751);
+  const mode = fs.statSync(first).mode & 0o777;
+  const before = fs.readdirSync(dir, { recursive: true }).sort();
+  const { files } = buildPlan(dir, { withTools: true, forceTools: true });
+  const rename = fs.renameSync;
+  let edited = false;
+  t.mock.method(fs, 'renameSync', (from, to) => {
+    rename(from, to);
+    if (to === first && !edited) {
+      edited = true;
+      writeFileSync(last, '用户刚修改');
+    }
+  });
+  assert.throws(() => applyPlan(dir, files), /发生变化.*重新预览/);
+  assert.equal(readFileSync(first, 'utf8'), '原覆盖检查');
+  assert.equal(fs.statSync(first).mode & 0o777, mode);
+  assert.equal(readFileSync(last, 'utf8'), '用户刚修改');
+  assert.deepEqual(fs.readdirSync(dir, { recursive: true }).sort(), before);
+});
+
+test('安装工具：新路径独占提交，恢复失败须保留可定位的原文件并继续撤回其他项', t => {
+  const { dir, tools, first, last } = toolsProject(t);
+  const { files } = buildPlan(dir, { withTools: true, forceTools: true });
+  const link = fs.linkSync;
+  const rename = fs.renameSync;
+  t.mock.method(fs, 'linkSync', (from, to) => {
+    if (to === last) writeFileSync(to, '用户刚新建', { flag: 'wx' });
+    return link(from, to); // 复查与提交之间同名文件出现，触发真实的 EEXIST。
+  });
+  t.mock.method(fs, 'renameSync', (from, to) => {
+    if (to === first && existsSync(last)) return rename(from, join(dir, 'missing', 'restore'));
+    return rename(from, to);
+  });
+  assert.throws(() => applyPlan(dir, files), error => {
+    assert.match(error.message, /EEXIST/);
+    assert.match(error.message, /恢复.*失败.*ENOENT/);
+    const [work] = fs.readdirSync(tools).filter(name => name.startsWith('.an-skill-sync-'));
+    const backup = join(tools, work, 'notes-coverage.mjs.bak');
+    assert.ok(error.message.includes(backup));
+    assert.equal(readFileSync(backup, 'utf8'), '原覆盖检查');
+    return true;
+  });
+  assert.equal(readFileSync(last, 'utf8'), '用户刚新建');
+  assert.deepEqual(fs.readdirSync(join(dir, '.agents')), ['notes']);
+  assert.ok(existsSync(join(dir, '.agents', 'notes', 'implemented')));
+});
+
 test('被跳过的文件必须在输出里逐条出现（否则 --check 的「已是最新」是假绿）', () => {
   /* 实测教训：把 fork 还原之后跑 --dry-run，只看到「一致 9，需更新 0」，
      完全看不出那份 fork 被跳过、更看不出它存在。 */
@@ -316,25 +378,60 @@ test('双入口：旧技能名、Claude 和 notes-scripts 不新建第二份，�
   }
 });
 
+function isolatedBundle(dir) {
+  const pkg = join(dir, 'bundle');
+  const source = join(pkg, 'skills', 'agent-notes');
+  mkdirSync(join(pkg, 'skills'), { recursive: true });
+  cpSync(SOURCE_SKILL, source, { recursive: true });
+  for (const file of ['tools/configure-notes-gate.mjs', 'lib/skill-plan.js', 'lib/file-batch.js',
+    'lib/skill.js', 'lib/vendored-patch.js']) {
+    const dest = join(pkg, file);
+    mkdirSync(dirname(dest), { recursive: true });
+    cpSync(join(ROOT, file), dest);
+  }
+  writeFileSync(join(pkg, 'package.json'), JSON.stringify({ type: 'module' }));
+  const run = (...args) => spawnSync(NODE, [join(pkg, 'tools', 'configure-notes-gate.mjs'), '--root', dir, ...args],
+    { encoding: 'utf8', windowsHide: true });
+  return { pkg, source, run };
+}
+
+const gateTools = ['notes-coverage.mjs', 'notes-supersession.mjs'];
+for (const missing of gateTools) {
+  test(`隔离安装包：--with-tools 缺少 ${missing} 时拒绝整批，补齐后可重试`, t => {
+    const dir = fixture();
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    const { pkg, run } = isolatedBundle(dir);
+    const copyTool = name => cpSync(join(ROOT, 'tools', name), join(pkg, 'tools', name));
+    for (const name of gateTools) if (name !== missing) copyTool(name);
+    const before = fs.readdirSync(dir, { recursive: true }).sort();
+    for (const flags of [[], ['--check'], ['--dry-run']]) {
+      const failed = run('--with-tools', ...flags);
+      assert.equal(failed.status, 2, `${failed.stdout}${failed.stderr}`);
+      assert.match(failed.stderr, /配置配套失败/);
+      assert.ok(failed.stderr.includes(missing), failed.stderr);
+      assert.deepEqual(fs.readdirSync(dir, { recursive: true }).sort(), before);
+    }
+
+    copyTool(missing);
+    const installed = run('--with-tools');
+    assert.equal(installed.status, 0, installed.stderr);
+    for (const name of gateTools) {
+      assert.deepEqual(readFileSync(join(dir, 'tools', name)), readFileSync(join(pkg, 'tools', name)));
+    }
+    assert.equal(run('--with-tools', '--check').status, 0);
+  });
+}
+
 test('隔离安装包：自更新标记不下发，补丁锚点失效时配置失败且不写半套文件', () => {
   const dir = fixture();
   try {
-    const pkg = join(dir, 'bundle');
-    const source = join(pkg, 'skills', 'agent-notes');
+    const { source, run } = isolatedBundle(dir);
     const target = join(dir, '.agents', 'skills', 'agent-notes');
-    mkdirSync(join(pkg, 'skills'), { recursive: true });
-    cpSync(SOURCE_SKILL, source, { recursive: true });
-    for (const file of ['tools/configure-notes-gate.mjs', 'lib/skill-plan.js', 'lib/skill.js', 'lib/vendored-patch.js']) {
-      const dest = join(pkg, file);
-      mkdirSync(dirname(dest), { recursive: true });
-      cpSync(join(ROOT, file), dest);
-    }
-    writeFileSync(join(pkg, 'package.json'), JSON.stringify({ type: 'module' }));
     writeFileSync(join(source, '.synced-version'), 'local-version');
-    const run = () => spawnSync(NODE, [join(pkg, 'tools', 'configure-notes-gate.mjs'), '--root', dir],
-      { encoding: 'utf8', windowsHide: true });
     const first = run();
     assert.equal(first.status, 0, first.stderr);
+    assert.equal(existsSync(join(dir, 'tools')), false, '未指定 --with-tools 时，安装包可不含仓库级工具');
+    assert.equal(run('--check').status, 0);
     assert.equal(existsSync(join(target, '.synced-version')), false);
     const format = 'scripts/verify-agent-note-format.ts';
     const patched = readFileSync(join(target, format), 'utf8');

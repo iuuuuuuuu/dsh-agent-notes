@@ -38,14 +38,17 @@ Independent: 本篇处理的是**发布流程的记账一致性**，与前面三
 
 ## Decision
 
-新增 `tools/release-check.mjs`（`npm run release:check`，已接入 `check` 与 CI）：
+`npm run release:check` 和[上游同步候选](./2027-01-02-reviewed-upstream-sync.md)共用
+`tools/release-check.mjs` 的 `verifyRelease`，在准备补丁前和日常检查中执行同一套规则：
 
-1. `package.json` 当前版本**必须**在 CHANGELOG 有对应版本段；
+1. `package.json` 当前版本必须对应 CHANGELOG 的**首个已发布段**，仅出现在历史记录里不算；
 2. 版本段不得重复（语义化版本不允许复用版本号）；
 3. 版本段必须严格递减（文件里最新版本在前）；
 4. 每个版本段必须带 `YYYY-MM-DD` 日期；
-5. `[Unreleased]` 是唯一允许无日期的段；**存在时必须有内容** ——
-   空段说明「攒着不发」，而攒到什么时候此前完全看不见。
+5. `[Unreleased]` 可省略；若有，只能出现一次、位于所有版本段之前、不带日期且有变更条目。
+   升版预览把整段转成新版本段，不能在两个未发布段里任选一个；
+6. `package-lock.json` 顶层版本必须与包版本一致；若记录了 `packages[""].version`，也必须一致。
+   传递依赖不参与比较。升版本身仍要求三处版本齐全。
 
 `must`：**不检查 CHANGELOG 的内容是否准确**。判断「这段文字是否描述了本次
 变更」是语义问题，做不成可靠门禁，硬做会产出误报而误报的门禁会被绕过。
@@ -70,8 +73,9 @@ CI 的 `npm ci`，全都没进 CHANGELOG。已补齐。
 
 ## Consequences
 
-- **收益**：发版流程第一次有了机器可判定的落点。10 个测试，输入层故障注入 9/9 全部符合预期（含 3 条绿灯对照：删掉 Unreleased 段、往 Unreleased 攒内容、升版本号并同步加段都必须放行）。
+- **收益**：手工提前写了下一版说明、合并时重复了未发布段或只改了锁文件顶层版本，常规检查就能指出差异，不用等到生成同步候选。
 - **收益**：`[Unreleased]` 为空会红。这直接对应「攒着不发却看不见」—— 本仓库补 CHANGELOG 之前就处于这个状态。
+- **代价**：不能先提交带版本号的下一版说明，等以后再改包版本。待发布条目先写入 `[Unreleased]`，正式升版时再转段。
 - **代价与已知上限**：只管结构不管内容。一段写错了但格式正确的说明，本门禁放行。
 - **代价与已知上限**：`version.test.mjs` 与本门禁各管一半记账（前者管 tag，后者管 CHANGELOG）。两套判断理论上可能互相矛盾（例如 tag 打了但 CHANGELOG 没段 —— 这时 tag 测试绿、CHANGELOG 测试红）。目前没有测试断言「两个门禁不冲突」，若将来有人改动其中一条的判定口径，那种矛盾不会被自动发现。
 - **重访信号**：若开始发到 npm（而非仅 git tag），`package.json` 的 `files` 白名单、`publishConfig`、以及打包产物的完整性都需要新的门禁 —— 那时应该引入上游那套 `release:pack` + `verify-packed-install`，并重新评估上面那条「不做一键发版脚本」的结论。
@@ -79,13 +83,13 @@ CI 的 `npm ci`，全都没进 CHANGELOG。已补齐。
 ## Verification
 
 ```sh
-npm run release:check                  # 当前 package.json 0.5.0 与 CHANGELOG 对得上
-node --test tools/release-check.test.mjs  # 10 个用例
-npm run gate:fault-injection           # 含「自证清单必须有真实用例」
+npm run release:check                     # 当前包、锁文件与日志
+node --test tools/release-check.test.mjs  # 含未发布段的重复、错位、日期及候选重放
+npm run gate:fault-injection              # 含「自证清单必须有真实用例」
 ```
 
-故障注入（已实测，输入层 9/9）：版本号无对应段、同一版本出现两次、版本顺序
-不是最新在前、版本段缺日期、日期格式不对、`[Unreleased]` 为空 —— 各自变红；
+输入对照：当前版本无对应段或仅见于旧段、版本重复或顺序不对、日期缺失或格式不对、
+`[Unreleased]` 为空、重复、错位或带日期，以及锁文件顶层或根包版本滞后，均应报错；
 删掉 `[Unreleased]` 段、往 Unreleased 攒内容、升版本号并同步加段 —— 各自放行。
 
 其中「版本顺序」那条的构造踩了个坑：最初用两次字符串 `replace` 试图打乱

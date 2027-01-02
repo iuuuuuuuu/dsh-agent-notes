@@ -2,6 +2,8 @@
 
 Status: implemented
 
+> 当前范围：[固定提交读取](2027-01-02-pinned-upstream-reads.md)部分取代下文拒绝换源的结论。分支仍只用原来源，同一端点超时仍不重试。
+
 > 本篇**推翻**了
 > [2026-10-19-retry-wont-help-network-is-reset.md](../../rejected/architecture/2026-10-19-retry-wont-help-network-is-reset.md)
 > 的结论（那篇实测 7/7 立刻重试全失败，据此否决加重试）。

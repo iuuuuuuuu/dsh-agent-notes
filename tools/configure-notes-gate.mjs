@@ -15,10 +15,10 @@
  *
  * ## 它改什么、不改什么
  *
- * - **改**：`scripts/` 下的 vendored 脚本（含执行期补丁后的内容）、`assets/` 下的看板模板、
- *   以及（新建时）`SKILL.md` / `references/` / `templates/`。
- * - **不改**：目标仓库自己的 `.agents/notes/`（那是他的内容）、自己的门禁壳
- *   （`notes-gate.mjs`）、自己的额外脚本（`notes-coverage.mjs` 等）。
+ * - **改**：`scripts/` 下的配套脚本（含执行期补丁）与 `assets/` 下的看板模板。
+ *   新旧官方技能名下，无论新建或已存在，都会补齐缺失的 `SKILL.md`、`references/` 和 `templates/`。
+ * - **不改**：目标仓库自己的 `.agents/notes/` 和门禁壳（`notes-gate.mjs`）。
+ *   仅指定 `--with-tools` 时同步两份仓库级工具，安装包缺一份就不能生成计划。
  * - **沿用布局**：已有完整技能优先，其次是项目技能正文或 `.agents/notes-scripts/`；
  *   全新安装才创建 `.agents/skills/agent-notes/`。
  *
@@ -86,10 +86,8 @@ export function buildPlan(root, options = {}) {
      （实测：6 个仓库的副本都停在 Note-Ref 之前的版本，73 行差异）。 */
   if (options.withTools === true) {
     for (const name of ['notes-coverage.mjs', 'notes-supersession.mjs']) {
-      const from = join(PACKAGE_ROOT, 'tools', name);
-      if (!existsSync(from)) continue;
+      const content = readFileSync(join(PACKAGE_ROOT, 'tools', name));
       const targetPath = join(root, 'tools', name);
-      const content = readFileSync(from);
       const current = currentFile(root, targetPath);
       const same = current?.equals(content) === true;
       if (current && !same && options.forceTools !== true) {

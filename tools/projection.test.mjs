@@ -19,14 +19,30 @@ import { fileURLToPath } from 'node:url';
 
 import {
   PROJECTION_KEY, COMMAND_NAME, emptyProjectionState, parseSwitchArg,
-  isGlobalSwitch, applyProjection, mirrorPath, writeMirror, readMirror
+  isGlobalSwitch, applyProjection, registerProjection, mirrorPath, writeMirror, readMirror
 } from '../lib/projection.js';
+import { mountHarness } from './harness.mjs';
 
 const ROOT = fileURLToPath(new URL('..', import.meta.url));
 
 /** 造一个 command/run 事件。 */
-function runEvent(args, seq = 1) {
-  return { type: 'command/run', seq, data: { name: COMMAND_NAME, args } };
+function runEvent(args, seq = 1, commandId) {
+  return { type: 'command/run', seq, data: { name: COMMAND_NAME, args, ...(commandId && { commandId }) } };
+}
+
+function doneEvent(commandId, kind = 'success', seq = 2) {
+  return { type: 'command/done', seq, data: { commandId, kind } };
+}
+
+function projectionFor(stateFile) {
+  let definition;
+  const ctx = {
+    inject: (_deps, callback) => callback(ctx), effect: callback => callback(),
+    sessionProjections: { register(value) { definition = value; } }
+  };
+  registerProjection(ctx, stateFile);
+  assert.equal(definition.key, PROJECTION_KEY);
+  return definition;
 }
 
 test('投影：开启命令把状态置为开', () => {
@@ -69,10 +85,104 @@ test('投影：status/gate/init 与无关命令都不改状态', () => {
   assert.equal(applyProjection(base, other), base, '别的命令不得改状态');
 });
 
-test('投影：只认 command/run，不认 command/done', () => {
+test('投影：孤立的 command/done 不能改变开关', () => {
   const base = emptyProjectionState();
   const done = { type: 'command/done', seq: 2, data: { name: COMMAND_NAME, kind: 'success' } };
   assert.equal(applyProjection(base, done), base, 'command/done 不带 args，不能据它改状态');
+});
+
+test('投影：仅匹配成功回执，跨检查点重放与完整日志一致', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'an-replay-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const projection = projectionFor(join(dir, 'state.json'));
+  assert.equal(projection.stateVersion, 2);
+  const initial = projection.init();
+  const run = runEvent('off', 1, 'local');
+  const waiting = projection.apply(initial, run);
+  assert.equal(waiting.enabled, null);
+  assert.equal(projection.wire.view(waiting), projection.wire.view(initial), '等待结果不发布新状态');
+  for (const other of [runEvent('status', 2, 'other'), runEvent('on --yes', 3, 'bad'), doneEvent('other')]) {
+    assert.equal(projection.apply(waiting, other), waiting);
+  }
+  const done = doneEvent('local', 'success', 4);
+  const restored = projection.stateSchema.parse(JSON.parse(JSON.stringify(waiting)));
+  const result = projection.apply(restored, done);
+  assert.deepEqual(result, [run, done].reduce(projection.apply, initial));
+  assert.deepEqual(projection.wire.view(result), { enabled: false, global: null, session: true });
+  assert.equal(projection.apply(result, done), result, '重复回执不能重复生效');
+});
+
+test('投影：真实写盘失败时，会话与全局开关均不提前生效', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'an-commit-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const parent = join(dir, 'not-a-directory');
+  writeFileSync(parent, '占用配置目录');
+  const stateFile = join(parent, 'state.json');
+  const { registered } = mountHarness({ stateFile });
+  const command = registered.commands.find(item => item.name === COMMAND_NAME);
+  const projection = projectionFor(stateFile);
+  const initial = projection.init();
+  const before = projection.wire.view(initial);
+  for (const rawInput of ['off', 'off --global']) {
+    const waiting = projection.apply(initial, runEvent(rawInput, 1, rawInput));
+    assert.equal(projection.wire.view(waiting), before);
+    const result = await command.handler({ rawInput, agent: { id: 'current' } });
+    assert.equal(result.kind, 'error');
+    const failed = projection.apply(waiting, doneEvent(rawInput, result.kind));
+    assert.deepEqual(failed, initial);
+    assert.equal(projection.wire.view(failed), before);
+  }
+});
+
+test('投影：交错命令按作用域独立结算，迟到和失败的回执不能覆盖较新的成功', () => {
+  const fold = (...events) => events.reduce(applyProjection, emptyProjectionState());
+  const older = runEvent('off', 1, 'older');
+  const newer = runEvent('on', 2, 'newer');
+  const global = runEvent('reset --global', 3, 'global');
+  const waiting = fold(older, newer, global, doneEvent('newer', 'success', 4));
+  assert.equal(waiting.enabled, true);
+  assert.equal(applyProjection(waiting, doneEvent('older', 'success', 5)), waiting);
+  const reset = applyProjection(waiting, doneEvent('global', 'success', 6));
+  assert.equal(reset.lastArg, 'reset --global');
+  assert.equal(reset.enabled, true);
+  assert.equal(fold(older, newer, doneEvent('newer', 'error', 3), doneEvent('older', 'success', 4)).enabled, false);
+});
+
+test('投影：交错的全局命令按当前镜像显示，回执先后不改变最终值', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'an-global-overlap-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const file = join(dir, 'state.json');
+  const run = mountSwitch(file);
+  const { init, apply, wire } = projectionFor(file);
+
+  // 由真实命令写盘，单独控制日志回执顺序，不依赖宿主调度。
+  const off = apply(init(), runEvent('off --global', 1, 'off'));
+  await run('off --global');
+  const waiting = apply(off, runEvent('on --global', 2, 'on'));
+  assert.deepEqual(wire.view(waiting), { enabled: false, global: false, session: false });
+  await run('on --global');
+  const global = JSON.parse(readFileSync(file, 'utf8')).global;
+  assert.equal(global, true);
+  assert.equal(readMirror(file), global);
+  const expected = { enabled: global, global, session: false };
+  assert.deepEqual(wire.view(waiting), expected, '同一日志位置重新查快照也能读到已落盘的全局值');
+
+  for (const [first, last] of [['off', 'on'], ['on', 'off']]) {
+    const partial = apply(waiting, doneEvent(first, 'success', 3));
+    assert.deepEqual(wire.view(partial), expected);
+    const final = apply(partial, doneEvent(last, 'success', 4));
+    assert.deepEqual(wire.view(final), expected);
+  }
+});
+
+test('投影：无回执的命令有上限，不挤掉最新一次', () => {
+  let state = emptyProjectionState();
+  for (let i = 0; i < 64; i++) state = applyProjection(state, runEvent('on', i, String(i)));
+  assert.equal(state.pending.length, 32);
+  assert.equal(applyProjection(state, doneEvent('0')), state);
+  const completed = applyProjection(state, doneEvent('63', 'success', 64));
+  assert.equal(completed.enabled, true);
+  assert.equal(completed.pending.length, 0);
 });
 
 test('投影：重复同一命令返回原引用（不触发无谓重算）', () => {
@@ -119,6 +229,116 @@ test('镜像：损坏文件读成 null，不抛（显示乐观，但不崩）', 
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+function mountSwitch(stateFile) {
+  const { registered } = mountHarness({ stateFile });
+  const command = registered.commands.find(item => item.name === COMMAND_NAME);
+  assert.ok(command, '应注册开关命令');
+  return async rawInput => {
+    const result = await command.handler({ rawInput, agent: { id: 'current' } });
+    assert.equal(result.kind, 'success', result.text);
+    return result.text;
+  };
+}
+
+test('镜像：global.json 作状态文件，启动、命令写入和重载都保留完整状态', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'an-mirror-state-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const file = join(dir, 'global.json');
+  const initial = { version: 1, global: true, pluginVersion: '1.2.3', sessions: { other: false } };
+  writeFileSync(file, JSON.stringify(initial));
+  const run = mountSwitch(file);
+  assert.deepEqual(JSON.parse(readFileSync(file, 'utf8')), initial, '启动同步也不能覆盖状态');
+  await run('off --global');
+  await run('on');
+  const status = await mountSwitch(file)('status');
+  assert.match(status, /全局默认: 关/);
+  assert.match(status, /本会话\s*: 开/);
+  assert.notEqual(mirrorPath(file), file);
+  assert.equal(readMirror(file), false);
+  assert.deepEqual(JSON.parse(readFileSync(file, 'utf8')), {
+    ...initial, global: false, sessions: { other: false, current: true }
+  });
+});
+
+test('镜像：同目录的不同自定义文件各自读回，互不覆盖', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'an-mirror-custom-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const files = ['state.json', '项目', '项目.json'].map(name => join(dir, name));
+  writeMirror(files[0], true);
+  writeMirror(files[1], false);
+  writeMirror(files[2], null);
+  assert.deepEqual(files.map(readMirror), [true, false, null]);
+  writeMirror(files[2], true);
+  writeMirror(files[0], null);
+  assert.deepEqual(files.map(readMirror), [null, false, true]);
+});
+
+test('镜像：新位置被其他状态占用时，不能改写或读作镜像', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'an-mirror-occupied-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const file = join(dir, 'custom.json');
+  const occupied = mirrorPath(file);
+  await mountSwitch(occupied)('off --global');
+  const original = readFileSync(occupied, 'utf8');
+  await mountSwitch(file)('on --global');
+  assert.equal(readFileSync(occupied, 'utf8'), original);
+  assert.equal(readMirror(file), null);
+  assert.match(await mountSwitch(file)('status'), /全局默认: 开/);
+});
+
+test('镜像：先有镜像再用作状态，同值命令也必须真正保存', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'an-mirror-adopt-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const file = join(dir, 'custom.json');
+  const original = mountSwitch(file);
+  await original('off --global');
+  const adopted = mirrorPath(file);
+  const custom = mountSwitch(adopted);
+  assert.match(await custom('status'), /全局默认: 未设置/);
+  assert.doesNotMatch(await custom('off --global'), /原本就是该值/);
+  await original('on --global');
+  assert.deepEqual(JSON.parse(readFileSync(adopted, 'utf8')), { version: 1, global: false, sessions: {} });
+  assert.match(await mountSwitch(adopted)('status'), /全局默认: 关/);
+});
+
+test('镜像：不能把尚未创建的自定义状态文件当作目录', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'an-mirror-dir-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const file = join(dir, '.agent-notes-mirrors');
+  await mountSwitch(file)('off --global');
+  assert.equal(JSON.parse(readFileSync(file, 'utf8')).global, false);
+  assert.match(await mountSwitch(file)('status'), /全局默认: 关/);
+});
+
+test('镜像：默认路径兼容旧接口，同目录改用 global.json 作状态后两者仍隔离', async t => {
+  const home = mkdtempSync(join(tmpdir(), 'an-mirror-home-'));
+  const previous = process.env.DSH_HOME;
+  t.after(() => {
+    if (previous === undefined) delete process.env.DSH_HOME;
+    else process.env.DSH_HOME = previous;
+    rmSync(home, { recursive: true, force: true });
+  });
+  process.env.DSH_HOME = home;
+  const legacy = join(home, 'agent-notes', 'global.json');
+  assert.equal(mirrorPath(), legacy);
+  await mountSwitch()('off --global');
+  assert.equal(readMirror(), false);
+  const custom = mountSwitch(legacy);
+  assert.match(await custom('status'), /全局默认: 未设置/, '不能把默认镜像当成自定义状态载入');
+  await custom('on --global');
+  await custom('off');
+  assert.equal(readMirror(), false, '旧位置被占用后，默认视图不应改读自定义状态');
+  const defaults = mountSwitch();
+  assert.notEqual(mirrorPath(), legacy, '默认镜像应避开已投入使用的状态文件');
+  assert.deepEqual(JSON.parse(readFileSync(mirrorPath(), 'utf8')), { global: false });
+  await defaults('reset --global');
+  assert.equal(readMirror(), null);
+  assert.equal(readMirror(legacy), true);
+  const status = await mountSwitch(legacy)('status');
+  assert.match(status, /全局默认: 开/);
+  assert.match(status, /本会话\s*: 关/);
 });
 
 test('客户端 bundle：信封契约（id 必须等于包名）', () => {

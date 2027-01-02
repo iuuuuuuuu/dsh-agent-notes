@@ -16,13 +16,13 @@
  *
  * ## 检查什么
  *
- * 1. `package.json` 的当前版本**必须**在 CHANGELOG 里有对应段
- *    （`[Unreleased]` 之后的第一个已发布段）；
- * 2. CHANGELOG 里的版本段必须**严格递增**且无重复；
- * 3. 每个版本段必须带 `YYYY-MM-DD` 日期；
- * 4. `[Unreleased]` 是唯一允许没有日期的段；
- * 5. 若存在 `[Unreleased]`，它必须有内容 —— 空段说明「攒着不发」，
- *    而攒着不发本身就该被看见（要么发，要么把内容挪进版本段）。
+ * 1. `package.json` 的版本与锁文件顶层及其中已记录的根包版本一致；
+ * 2. 当前包版本必须对应 CHANGELOG 的首个已发布段；
+ * 3. 已发布段从上到下按版本严格递减，不得重复；
+ * 4. 每个已发布段必须带 `YYYY-MM-DD` 日期；
+ * 5. `[Unreleased]` 可省略。若有，只能出现一次、置顶且不带日期，
+ *    并且必须有内容（没有未发布的变更就删掉该段）。
+ *    升版预览会把这一段整体转成新版本段。
  *
  * ## 不检查什么
  *
@@ -114,6 +114,11 @@ export function verifyRelease(options = {}) {
         + '装出来的包与发布的包版本号不同。修复：npm install --package-lock-only。'
       );
     }
+    /* 旧锁文件未必记录根包；有记录就必须一致，升版时另要求三处齐全。 */
+    const rootVersion = lock?.packages?.['']?.version;
+    if (rootVersion !== undefined && rootVersion !== pkg.version) {
+      errors.push(`package-lock.json 的根包版本是 ${rootVersion}，必须与 package.json 的 ${pkg.version} 一致。`);
+    }
   } catch (error) {
     errors.push(
       `package-lock.json 读取或解析失败：${error instanceof Error ? error.message : String(error)}`
@@ -121,15 +126,17 @@ export function verifyRelease(options = {}) {
     );
   }
 
-  /* 1. 当前版本必须有对应段。没有 = 用户看到的发布说明是空的。 */
+  /* 1. 当前版本只在历史中出现，不代表最新的发布说明与包版本一致。 */
+  const newest = released[0];
   const hasCurrent = released.some((s) => s.version === pkg.version);
   if (!hasCurrent) {
-    const newest = released[0];
     errors.push(
       `package.json 版本 ${pkg.version} 在 CHANGELOG.md 里没有对应段`
       + `${newest === undefined ? '（CHANGELOG 里一个已发布段都没有）' : `（最新的是 ${newest.version}）`}。`
       + '发布前必须先把本次变更写进版本段。'
     );
+  } else if (newest.version !== pkg.version) {
+    errors.push(`CHANGELOG.md 的首个已发布段是 [${newest.version}]，与 package.json 当前版本 ${pkg.version} 不一致。`);
   }
 
   /* 2. 版本段不得重复 —— 重复说明版本号被复用，语义化版本不允许。 */
@@ -162,8 +169,14 @@ export function verifyRelease(options = {}) {
     }
   }
 
-  /* 5. [Unreleased] 存在时必须有内容 —— 空段说明「攒着不发」却看不见。 */
+  /* 5. 升版预览会转换整个未发布段，所以它只能是无日期的第一段。 */
   if (unreleased !== undefined) {
+    if (sections.some((s, index) => index > 0 && s.version === 'Unreleased')) {
+      errors.push('CHANGELOG.md 的 [Unreleased] 段只能出现一次，且必须位于所有版本段最前面。');
+    }
+    if (unreleased.date !== null) {
+      errors.push('CHANGELOG.md 的 [Unreleased] 段不能带日期（应为 ## [Unreleased]）。');
+    }
     const hasContent = unreleased.body
       .split('\n')
       .some((line) => /^\s*[-*]\s+\S/.test(line));

@@ -294,6 +294,34 @@ test('commands: 工作树子目录下初始化、状态和副本同步均定位�
   assert.doesNotMatch(again.text, /--yes|已写入|版本一致/);
 });
 
+test('commands: 相对笔记根随工作树切换，非 Git 目录以会话目录为准', async t => {
+  let cwd;
+  const notesRoot = 'docs/decisions';
+  const box = mount({ notesRoot, workingDirectory: { get: () => cwd } });
+  const original = process.cwd();
+  t.after(() => { process.chdir(original); box.cleanup(); });
+  process.chdir(box.dir); // 若错误地从宿主初始化，也只能写进本测试的临时目录。
+
+  const repo = join(box.dir, 'repo');
+  const other = join(box.dir, '另一工作树');
+  const plain = join(box.dir, 'plain');
+  mkdirSync(join(repo, '.git'), { recursive: true });
+  mkdirSync(other);
+  writeFileSync(join(other, '.git'), 'gitdir: ../repo/.git/worktrees/other\n');
+  for (const base of [repo, other, plain]) {
+    cwd = base === plain ? base : join(base, 'src');
+    mkdirSync(cwd, { recursive: true });
+    const expected = join(base, notesRoot);
+    const init = await box.handler(invoke('init'));
+    assert.equal(init.kind, 'success', init.text);
+    assert.ok(existsSync(join(expected, 'implemented')));
+    assert.ok((await box.handler(invoke('status'))).text.includes(expected));
+    assert.deepEqual(box.notes.roots(cwd), [expected]);
+    if (base !== cwd) assert.equal(existsSync(join(cwd, notesRoot)), false);
+  }
+  assert.equal(existsSync(join(box.dir, notesRoot)), false);
+});
+
 test('commands: init 建出笔记树骨架', async () => {
   const box = mount();
   try {

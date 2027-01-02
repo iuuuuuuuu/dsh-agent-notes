@@ -1,74 +1,42 @@
-# 定时跟随上游并自动合并。
-#
-# 存在理由：`skills/agent-notes` 是 czm15053/write-notes-like-deepseek 的
-# vendored 副本。上游改规则时，副本不会自己跟进 —— 而合并不该靠人记得。
-#
-# 这里做的是**把原始上游合并进本仓库**，然后由插件在启动时自动拉本仓库
-# （见 lib/self-update.js）。两段链路合起来，上游改规则 -> 用户机器生效，
-# 中间不需要人工介入。
-#
-# 设计取舍：
-#   - 在 GitHub 上跑，不占用户机器网络，也不需要用户的 git 凭据；
-#   - 合并后必须跑完门禁才提交 —— 引进了未经校验的内容比落后更糟；
-#   - 合并失败就让 job 变红，人来判断，绝不静默吞掉。
+# 只在临时检出里生成受审候选；main 的必需检查由维护者发起的 PR 触发。
+# 同步不等于发布：标签与升版必须另获授权。
 name: upstream-sync
 
 on:
   schedule:
-    # 上游更新不会触发我们的事件，只能主动查。每天一次即可。
     - cron: '23 4 * * *'
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
-  # 避免两个同步任务同时 push 打架。
   group: upstream-sync
   cancel-in-progress: false
 
 jobs:
   sync:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
         with:
-          # 需要能 push 回去。
-          token: ${{ secrets.GITHUB_TOKEN }}
+          # 保留完整历史与标签：候选也要过真实的版本和归档基线检查。
+          fetch-depth: 0
+          persist-credentials: false
 
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
 
-      # --auto 会用 git ls-remote 查上游真实 HEAD（不是 GitHub API，
-      # 后者未认证 60 次/小时就 403），与已同步的 ref 相同则直接退出 0。
-      # 有差异才逐个拉文件覆盖，并更新 tools/upstream-manifest.json。
-      - name: 合并上游最新 commit
+      - name: 检查上游并同步到临时检出
         id: sync
         run: |
           node tools/sync-upstream.mjs --auto
-          # 判断是否真的改动了文件，决定后续步骤跑不跑。
-          if git diff --quiet && git diff --cached --quiet; then
-            echo "changed=false" >> "$GITHUB_OUTPUT"
-            echo "已是最新，无需提交。"
-          else
-            echo "changed=true" >> "$GITHUB_OUTPUT"
-            echo "检测到上游更新："
-            git diff --stat
-          fi
-
-      # 版本号必须跟着动 —— dsh 市场 / 官方插件源 / 第三方看的是版本号，
-      # 内容变了但版本号不动，对它们来说等于没更新。
-      # 上游合并属于内容更新，按 minor 递增（0.2.0 -> 0.3.0）。
-      - name: 递增版本号
-        if: steps.sync.outputs.changed == 'true'
-        id: bump
-        run: |
-          before=$(node -p "require('./package.json').version")
-          node tools/bump-version.mjs minor
-          after=$(node -p "require('./package.json').version")
-          echo "version=$after" >> "$GITHUB_OUTPUT"
-          echo "版本号：$before -> $after"
+          changes=$(git status --porcelain --untracked-files=all)
+          changed=false
+          if [ -n "$changes" ]; then changed=true; fi
+          echo "changed=$changed" >> "$GITHUB_OUTPUT"
 
       - name: 安装回归依赖与 Chromium
         if: steps.sync.outputs.changed == 'true'
@@ -76,34 +44,59 @@ jobs:
           npm ci
           npx --no-install playwright-core install --with-deps chromium
 
-      # 只有真的合并了才需要跑门禁 —— 没改动时跑一遍纯属浪费。
-      - name: 门禁（合并后必须通过才允许提交）
+      - name: 准备同步补丁与提交说明
+        if: steps.sync.outputs.changed == 'true'
+        run: |
+          npm run notices
+          node tools/prepare-upstream.mjs sync "$RUNNER_TEMP/upstream-sync-candidate"
+
+      # 验的是同步补丁，不是 HEAD 上一次提交，也不是尚未获准的发版版本。
+      - name: 门禁（同步候选）
         if: steps.sync.outputs.changed == 'true'
         run: |
           npm run verify
           npm run notes:gate
           npm test
           npm run gate:fault-injection
+          npm run notes:coverage -- --message-file "$RUNNER_TEMP/upstream-sync-candidate/COMMIT_EDITMSG"
+          npm run notes:supersession
+          npm run notices:check
+          npm run release:check
+          npm run md:links
+          npm run doc:refs
+          npm run corpus:floor
+          npm run publish:layout
+          npm run board:selectors
+          npm run ci:align
+          npm run docs:bilingual
+          npm run docs:links
+          npm run text:integrity
+          npm run eol
+          npm run syntax:check
+          npm run doc:budget
 
-      - name: 提交并推送
+      # 以通过门禁的暂存区为基线，单独预览 minor 升版；不伪造标签。
+      - name: 生成并校验升版预览
         if: steps.sync.outputs.changed == 'true'
         run: |
-          git config user.name 'github-actions[bot]'
-          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-          # 只提交同步会改到的路径。lib/client.js 不在其中：它只引用 vendored
-          # 资产的路径，内容不随 vendored 文件变化（build.mjs 也不打包 board HTML）。
-          git add tools/upstream-manifest.json upstream.json skills/agent-notes package.json
-          git commit -m "chore(sync): 合并上游并升级到 v${{ steps.bump.outputs.version }}
+          node tools/prepare-upstream.mjs preview "$RUNNER_TEMP/upstream-sync-candidate"
+          npm run verify
+          npm run notices:check
+          npm run release:check
+          for file in sync.patch COMMIT_EDITMSG REVIEW.md release-preview.patch; do test -s "$RUNNER_TEMP/upstream-sync-candidate/$file"; done
 
-          由 .github/workflows/upstream-sync.yml 自动生成。
-          合并后已通过 verify / notes:gate / test / fault-injection。"
-          git push
-
-      # tag 是给市场和用户看的版本标记。推了 tag 才算「发布了这一版」。
-      - name: 打 tag
+      - name: 上传待审工件
         if: steps.sync.outputs.changed == 'true'
-        run: |
-          tag="v${{ steps.bump.outputs.version }}"
-          git tag -a "$tag" -m "$tag"
-          git push origin "$tag"
-          echo "已发布 $tag"
+        uses: actions/upload-artifact@v7
+        with:
+          name: upstream-sync-candidate
+          if-no-files-found: error
+          path: |
+            ${{ runner.temp }}/upstream-sync-candidate/sync.patch
+            ${{ runner.temp }}/upstream-sync-candidate/COMMIT_EDITMSG
+            ${{ runner.temp }}/upstream-sync-candidate/REVIEW.md
+            ${{ runner.temp }}/upstream-sync-candidate/release-preview.patch
+
+      - name: 在运行摘要中显示审查步骤
+        if: steps.sync.outputs.changed == 'true'
+        run: cat "$RUNNER_TEMP/upstream-sync-candidate/REVIEW.md" >> "$GITHUB_STEP_SUMMARY"
