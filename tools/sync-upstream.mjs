@@ -229,7 +229,7 @@ async function compareWithBranch(branch = 'main') {
    | 401/403/429 | `http-status` → 环境 | 否（立刻重试只会加深限流） | 2 |
    | 其余 4xx（400/405/451…） | `http-status` → 环境 | 否 | 2 |
    | 传输层（`UND_ERR_*` / `ECONNRESET` / `terminated` / `socket hang up`…） | `transport` → 环境 | 是（3 次） | 2 |
-   | 本地超时（`TimeoutError`） | 环境 | 不重试同一端点；仅固定提交首个正文请求超时可直读另一源一次 | 2 |
+   | 本地超时（`TimeoutError`） | 环境 | 不重试同一端点；仅固定提交首个目录或正文请求超时可直读另一源一次 | 2 |
    | 上游目录结构变了（找不到目录 / `assets` 为空 / 只枚举到 <10 个文件） | `upstream-layout` → 契约 | 否 | 1 |
    | 同步路径没能比对完全部枚举文件；本地与清单的比对条目为空或少于记录数 | `incomplete-check` → 无法进行 | 否 | 2，**且零写入** |
    | 认不出来的错误 | 契约（默认拒绝方向，与改动前一致） | 否 | 1 |
@@ -384,6 +384,7 @@ export function exitCodeFor(error) {
  * 上限才被杀掉。CI 上（`upstream-sync.yml` 定时跑 `--auto`）这会把 job 一直挂到平台超时。
  * 而门禁挂住比门禁红更糟：没有任何结论，也没有人看得见。 */
 const FETCH_TIMEOUT_MS = 20_000;
+const PINNED_REF = /^[0-9a-f]{40}$/i;
 
 /**
  * 带超时的 `fetch`。超时抛出的错误归入「传输层」——**但不重试**：
@@ -464,7 +465,7 @@ export async function retryTransport(operation, options = {}) {
  * @returns {(repoPath: string) => Promise<string | undefined>} 读取仓库相对路径，404 时返回 undefined。
  */
 function createUpstreamReader(ref) {
-  const pinned = /^[0-9a-f]{40}$/i.test(ref);
+  const pinned = PINNED_REF.test(ref);
   const cdn = `https://${pinned ? 'gcore' : 'fastly'}.jsdelivr.net/gh/${UPSTREAM.slug}@${ref}`;
   let primary = pinned ? `https://raw.githubusercontent.com/${UPSTREAM.slug}/${ref}` : cdn;
   let alternate = cdn;
@@ -490,45 +491,44 @@ function createUpstreamReader(ref) {
   };
 }
 
-/**
- * 整个仓库树来自一次清单响应。每个子目录重新请求既多余，又可能混入其他版本。
- *
- * @param {string} ref 分支或 commit。
- */
-async function fetchUpstreamTree(ref) {
-  const url = `https://data.jsdelivr.com/v1/packages/gh/${UPSTREAM.slug}@${ref}`;
-  /* 清单请求同样会偶发被掐断（实测失败就出现在「待核对」之前的那一步），
-     所以也走同一套判据：传输层与 5xx/408 重试，其余 HTTP 失败直接抛。
-     这里的 404 语义与文件端点**不同** —— 它说明 ref 不存在或路径不在那棵树上，
-     是**真差异**，所以带 `endpoint: 'manifest'` 让分类函数判成 exit 1。 */
-  return await retryTransport(async () => {
-    const response = await fetchWithTimeout(url);
-    if (!response.ok) throw httpStatusError(response.status, 'manifest', `清单拉取失败 ${response.status}: ${url}`);
-    return await response.json();
-  });
+/** 目录端点的 404 表示该 ref 或路径不存在；不能同正文 404 一样忽略。 */
+async function readDirectoryListing(url, timeout) {
+  const response = await fetchWithTimeout(url, timeout);
+  if (!response.ok) throw httpStatusError(response.status, 'manifest', `清单拉取失败 ${response.status}: ${url}`);
+  return response.json();
 }
 
-/** 目录不存在时抛出，不能把无法枚举当成没有文件。 */
-function listUpstreamDir(payload, ref, dir) {
-  /** 在 jsDelivr 的树里按路径找节点；根节点自身 type 为 'gh'，只有子层才是 directory。 */
-  const find = (node, segments) => {
-    if (segments.length === 0) return node;
-    const [head, ...rest] = segments;
-    const next = (node.files ?? []).find((entry) => entry.name === head);
-    return next === undefined ? undefined : find(next, rest);
+/**
+ * 受管目录共用一份成功响应。只有固定提交在传输失败、408 或 5xx 时才改从 GitHub 读完整树，
+ * 首端超时则只用剩余预算尝试一次。正常同步不占用 GitHub API 的匿名配额。
+ * @returns {Promise<(path: string) => string[] | undefined>} 只列该目录的直接文件，未找到目录返回 undefined。
+ */
+async function fetchDirectoryReader(ref) {
+  const pinned = PINNED_REF.test(ref);
+  const url = `https://data.jsdelivr.com/v1/packages/gh/${UPSTREAM.slug}@${ref}`;
+  const timeout = pinned ? FETCH_TIMEOUT_MS * 3 / 4 : FETCH_TIMEOUT_MS;
+  const readTree = async () => {
+    const treeUrl = `https://api.github.com/repos/${UPSTREAM.slug}/git/trees/${ref}?recursive=1`;
+    const listing = await readDirectoryListing(treeUrl, FETCH_TIMEOUT_MS - timeout);
+    if (listing?.truncated !== false || !Array.isArray(listing.tree)) {
+      throw incompleteCheckError(`上游目录树已截断或不完整（ref=${ref}），不进行部分比对。`);
+    }
+    return (path) => {
+      if (!listing.tree.some(e => e.type === 'tree' && e.path === path)) return undefined;
+      const prefix = path + '/';
+      return listing.tree
+        .filter(e => e.type === 'blob' && e.path.startsWith(prefix) && !e.path.includes('/', prefix.length))
+        .map(e => e.path.slice(prefix.length));
+    };
   };
-
-  const base = UPSTREAM.pathPrefix.split('/').filter(Boolean);
-  const segments = dir === '' ? base : [...base, ...dir.split('/').filter(Boolean)];
-  const target = find(payload, segments);
-  if (target === undefined) {
-    // 静默返回空会让「上游路径改了」伪装成「无需合并」，那是假绿；必须响。
-    throw upstreamLayoutError(
-      `上游清单中找不到目录 "${UPSTREAM.pathPrefix}${dir === '' ? '' : `/${dir}`}"（ref=${ref}）。`
-      + '上游目录结构可能已变更，请人工核对后再同步。'
-    );
-  }
-  return (target.files ?? []).filter((entry) => entry.type === 'file').map((entry) => entry.name);
+  return retryTransport(async attempt => {
+    if (pinned && attempt === 2) return readTree();
+    const root = await readDirectoryListing(url, timeout);
+    return (path) => {
+      const dir = path.split('/').reduce((node, name) => node?.files?.find(e => e.name === name), root);
+      return dir?.files?.filter(e => e.type === 'file').map(e => e.name);
+    };
+  }, { onFirstTimeout: pinned ? readTree : undefined });
 }
 
 /**
@@ -563,10 +563,14 @@ function targetPath(rel, packageRoot = PACKAGE_ROOT) {
  * @returns {Promise<string[]>} 仓库内相对路径列表。
  */
 async function collectPaths(ref) {
-  const tree = await fetchUpstreamTree(ref);
+  const listFiles = await fetchDirectoryReader(ref);
   const paths = ['SKILL.md'];
   for (const dir of ['references', 'templates', 'scripts', 'assets']) {
-    const names = listUpstreamDir(tree, ref, dir);
+    const path = `${UPSTREAM.pathPrefix}/${dir}`;
+    const names = listFiles(path);
+    if (!names) {
+      throw upstreamLayoutError(`上游清单中找不到目录 "${path}"（ref=${ref}）。请人工核对后再同步。`);
+    }
     for (const name of names) paths.push(`${dir}/${name}`);
     if (dir === 'assets' && names.length === 0) {
       // 上游 assets 含看板模板；变空说明结构变了，不能当「没有这个目录」放过。
@@ -574,6 +578,23 @@ async function collectPaths(ref) {
     }
   }
   return paths;
+}
+
+/** 不把一次少列的路径当作获准移除的文件，否则会留下不再受清单管理的旧副本。 */
+function checkOmittedPaths(ref, paths) {
+  const previous = readManifest();
+  if (!previous) return;
+  const listed = new Set(paths);
+  const omitted = Object.keys(previous.files).filter(rel => !listed.has(rel));
+  if (!omitted.length) return;
+  if (PINNED_REF.test(ref) && typeof previous.ref === 'string'
+      && previous.ref.toLowerCase() === ref.toLowerCase()) {
+    throw incompleteCheckError(`同一固定提交的目录缺少已登记路径：${omitted.join('、')}。请核对清单。`);
+  }
+  const remaining = omitted.filter(rel => existsSync(targetPath(rel)));
+  if (remaining.length) {
+    throw upstreamLayoutError(`上游不再列出本地旧文件：${remaining.join('、')}。请人工核对删除或改名，未写入。`);
+  }
 }
 
 /**
@@ -817,6 +838,7 @@ async function main() {
       + `已枚举: ${paths.join(', ')}`
     );
   }
+  checkOmittedPaths(ref, paths);
   console.log(`待核对: ${paths.length} 个文件\n`);
 
   const manifest = { version: 1, ref, files: {} };

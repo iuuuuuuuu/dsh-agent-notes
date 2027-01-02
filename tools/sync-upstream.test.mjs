@@ -7,7 +7,7 @@
  */
 import { strict as assert } from 'node:assert';
 import { createHash } from 'node:crypto';
-import { existsSync, readFileSync, readdirSync, statSync, mkdtempSync, mkdirSync, writeFileSync, copyFileSync, rmSync } from 'node:fs';
+import { existsSync, readFileSync, readdirSync, statSync, mkdtempSync, mkdirSync, writeFileSync, copyFileSync, cpSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
@@ -64,6 +64,8 @@ import { resolve } from 'node:path';
 const MODE = process.env.INTERCEPT_MODE ?? '503';
 const manifestPath = resolve(process.env.INTERCEPT_MANIFEST);
 const rels = Object.keys(JSON.parse(readFileSync(manifestPath, 'utf8')).files ?? {});
+const missing = rels.find(rel => rel.startsWith('references/'));
+if (MODE === 'omitted') rels.splice(rels.indexOf(missing), 1);
 
 /* 按 jsDelivr packages 端点的形状造目录树。 */
 const root = { type: 'gh', name: 'gh', files: [] };
@@ -91,10 +93,36 @@ globalThis.fetch = async (input) => {
   process.stderr.write('INTERCEPT-CALL #' + call + ' ' + url + '\\n');
 
   if (url.includes('data.jsdelivr.com')) {
+    if (MODE === 'tree-connect') {
+      const cause = Object.assign(new Error('connect timeout'), { code: 'UND_ERR_CONNECT_TIMEOUT' });
+      throw new TypeError('fetch failed', { cause });
+    }
+    if (MODE === 'tree-503' || MODE === 'tree-retry-limit') return new Response('busy', { status: 503 });
+    if (MODE.startsWith('tree-')) throw new DOMException('目录响应超时', 'TimeoutError');
+    if (MODE === 'directory-404') return new Response('unknown', { status: 404 });
+    if (MODE === 'directory-limited') return new Response('slow down', { status: 429 });
+    if (MODE === 'directory-cancel') throw new DOMException('取消', 'AbortError');
     return new Response(JSON.stringify(root), {
       status: 200, headers: { 'content-type': 'application/json' }
     });
   }
+  if (url.startsWith('https://api.github.com/')) {
+    if (MODE === 'tree-retry-limit') return new Response('busy', { status: 503 });
+    const prefix = 'skills/write-notes-like-deepseek/';
+    const folders = ['references', 'templates', 'scripts', 'assets'];
+    const tree = folders.map(dir => ({ type: 'tree', path: prefix + dir }));
+    for (const rel of rels) tree.push({ type: 'blob', path: prefix + rel });
+    tree.push({ type: 'blob', path: 'other/scripts/extra.ts' },
+      { type: 'blob', path: prefix + 'scripts/nested/extra.ts' });
+    if (MODE === 'tree-timeout') throw new DOMException('备用目录响应超时', 'TimeoutError');
+    if (MODE === 'tree-new') tree.push({ type: 'blob', path: prefix + 'scripts/new.ts' });
+    return Response.json({ truncated: MODE === 'tree-short', tree });
+  }
+  if (MODE === 'omitted') {
+    const rel = decodeURIComponent(url.split('/skills/write-notes-like-deepseek/')[1]);
+    return new Response(readFileSync(resolve('skills/agent-notes', rel)));
+  }
+  if (MODE.startsWith('tree-')) return new Response('备用目录中的新内容');
 
   const firstFile = url.includes('raw.githubusercontent.com') && url.endsWith('/SKILL.md');
   if (MODE === 'changed-source') {
@@ -134,11 +162,11 @@ function manifestEntryCount() {
 /**
  * 起一次「网络边界被拦住」的真实 CLI 运行。
  *
- * @param {'503' | 'all404' | 'socket' | 'recover' | 'timeout' | 'slow' | 'cancel' | 'limited' | 'changed-source'} mode 拦截模式。
+ * @param {string} mode 拦截模式。
  * @param {string[]} [args] CLI 参数。
- * @param {{ sandbox?: boolean }} [options] `sandbox=true` 时在**仓库的隔离副本**里跑
+ * @param {{ sandbox?: boolean, omitLocal?: string }} [options] `sandbox=true` 时在**仓库的隔离副本**里跑
  *   （脚本 + 两份数据文件都是副本）—— 凡是要走写盘路径的用例都必须用它。
- * @returns {{ code: number, out: string, fileCalls: number, fileUrls: string[], manifestCalls: number, sandboxRoot?: string, manifestPath: string }} 结果与请求计数。
+ * @returns {{ code: number, out: string, fileCalls: number, fileUrls: string[], manifestCalls: number, manifestUrls: string[], changes: string[], sandboxRoot?: string, manifestPath: string }} 结果与请求计数。
  */
 function runSyncIntercepted(mode, args = ['--check'], options = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'sync-intercept-'));
@@ -157,6 +185,11 @@ function runSyncIntercepted(mode, args = ['--check'], options = {}) {
       copyFileSync(join(PACKAGE_ROOT, 'tools', 'sync-upstream.mjs'), join(dir, 'tools', 'sync-upstream.mjs'));
       copyFileSync(join(PACKAGE_ROOT, 'tools', 'upstream-manifest.json'), join(dir, 'tools', 'upstream-manifest.json'));
       copyFileSync(join(PACKAGE_ROOT, 'upstream.json'), join(dir, 'upstream.json'));
+      if (mode === 'omitted') {
+        const source = join(PACKAGE_ROOT, 'skills', 'agent-notes');
+        const omit = options.omitLocal && join(source, options.omitLocal);
+        cpSync(source, join(dir, 'skills', 'agent-notes'), { recursive: true, filter: path => path !== omit });
+      }
       root = dir;
       script = join(dir, 'tools', 'sync-upstream.mjs');
       manifestFile = join(dir, 'tools', 'upstream-manifest.json');
@@ -164,6 +197,7 @@ function runSyncIntercepted(mode, args = ['--check'], options = {}) {
 
     const preload = join(dir, 'intercept.mjs');
     writeFileSync(preload, INTERCEPT_SOURCE, 'utf8');
+    const before = options.sandbox ? snapshotTree(root) : undefined;
     const result = spawnSync(NODE, ['--import', pathToFileURL(preload).href, script, ...args], {
       cwd: root,
       encoding: 'utf8',
@@ -177,12 +211,16 @@ function runSyncIntercepted(mode, args = ['--check'], options = {}) {
     });
     const out = `${result.stdout ?? ''}${result.stderr ?? ''}`;
     const lines = out.split('\n').filter((line) => line.includes('INTERCEPT-CALL'));
-    const fileUrls = lines.filter(line => !line.includes('data.jsdelivr.com')).map(line => line.split(' ').at(-1));
+    const urls = lines.map(line => line.split(' ').at(-1));
+    const isDirectory = url => ['data.jsdelivr.com', 'api.github.com'].includes(new URL(url).hostname);
+    const manifestUrls = urls.filter(isDirectory);
+    const fileUrls = urls.filter(url => !isDirectory(url));
     return {
       code: result.status ?? -1,
       out,
       fileCalls: fileUrls.length, fileUrls,
-      manifestCalls: lines.filter((line) => line.includes('data.jsdelivr.com')).length,
+      manifestCalls: manifestUrls.length, manifestUrls,
+      changes: before ? diffSnapshots(before, snapshotTree(root)) : [],
       sandboxRoot: options.sandbox === true ? root : undefined,
       manifestPath: manifestFile
     };
@@ -505,6 +543,92 @@ test('口径表：认类别不认措辞 —— HTTP 状态、传输层、认不�
 
   /* 认不出来时默认站在「真差异」一侧：认不出来不等于没问题。 */
   assert.equal(env(new Error('404 Not Found')), false, '认不出来的默认按真差异处理');
+});
+
+test('固定目录：超时后只采用同提交的一棵完整树，仍核对远端新增和变化的正文', () => {
+  const { ref } = JSON.parse(readFileSync(join(PACKAGE_ROOT, 'upstream.json'), 'utf8'));
+  const slug = 'czm15053/write-notes-like-deepseek';
+  const result = runSyncIntercepted('tree-new');
+  assert.equal(result.code, 1, result.out);
+  assert.deepEqual(result.manifestUrls, [
+    `https://data.jsdelivr.com/v1/packages/gh/${slug}@${ref}`,
+    `https://api.github.com/repos/${slug}/git/trees/${ref}?recursive=1`
+  ]);
+  assert.equal(result.fileCalls, manifestEntryCount() + 1);
+  assert.ok(result.fileUrls.every(url => url.startsWith(`https://raw.githubusercontent.com/${slug}/${ref}/skills/write-notes-like-deepseek/`)));
+  assert.match(result.out, /新增 1/);
+  assert.match(result.out, /scripts[/]new[.]ts/);
+  assert.doesNotMatch(result.out, /extra[.]ts/);
+});
+
+test('固定目录：连接中断和 503 在原次数内用同一提交换源，连续故障仍拒绝', () => {
+  for (const mode of ['tree-connect', 'tree-503', 'tree-retry-limit']) {
+    const r = runSyncIntercepted(mode);
+    const hosts = ['data.jsdelivr.com', 'api.github.com'];
+    const failed = mode === 'tree-retry-limit';
+    if (failed) hosts.push('data.jsdelivr.com');
+    assert.deepEqual(r.manifestUrls.map(url => new URL(url).hostname), hosts);
+    assert.equal(r.code, failed ? 2 : 1, r.out);
+    assert.equal(r.fileCalls, failed ? 0 : manifestEntryCount());
+  }
+});
+
+test('固定目录：截断或双端超时不使用本地清单替代，不写入；限流、取消、404 和分支不换源', () => {
+  for (const [mode, code, count, ref] of [
+    ['tree-short', 2, 2], ['tree-timeout', 2, 2], ['tree-timeout', 2, 1, 'main'],
+    ['directory-404', 1, 1], ['directory-limited', 2, 1], ['directory-cancel', 2, 1]
+  ]) {
+    const result = runSyncIntercepted(mode, ref ? ['--yes', '--ref', ref] : ['--yes'], { sandbox: true });
+    try {
+      assert.equal(result.code, code, result.out);
+      assert.equal(result.manifestCalls, count, result.out);
+      assert.equal(result.fileCalls, 0);
+      assert.deepEqual(result.changes, []);
+      assert.doesNotMatch(result.out, /无需合并|已是最新/);
+    } finally {
+      rmSync(result.sandboxRoot, { recursive: true, force: true });
+    }
+  }
+});
+
+test('目录少列原有文件：同一提交不缩减基线，切换版本也不留下清单外的旧副本', () => {
+  for (const [args, code] of [[['--check'], 2], [['--yes'], 2], [['--ref', 'f'.repeat(40), '--yes'], 1]]) {
+    const result = runSyncIntercepted('omitted', args, { sandbox: true });
+    try {
+      assert.equal(result.code, code, result.out);
+      assert.match(result.out, /references[/]/);
+      assert.doesNotMatch(result.out, /无需合并|已记录|合并完成/);
+      assert.deepEqual(result.changes, []);
+    } finally {
+      rmSync(result.sandboxRoot, { recursive: true, force: true });
+    }
+  }
+});
+
+test('目录少列原有文件：同提交大小写等价，人工移除旧文件后仅新提交可以更新记录', () => {
+  const { ref, files } = JSON.parse(readFileSync(join(PACKAGE_ROOT, 'tools', 'upstream-manifest.json'), 'utf8'));
+  const omitLocal = Object.keys(files).find(rel => rel.startsWith('references/'));
+  const equivalent = ref === ref.toUpperCase() ? ref.toLowerCase() : ref.toUpperCase();
+  assert.ok(omitLocal && equivalent !== ref);
+  for (const [target, mode, code] of [
+    [equivalent, '--check', 2], [equivalent, '--yes', 2], ['e'.repeat(40), '--yes', 0]
+  ]) {
+    const result = runSyncIntercepted('omitted', ['--ref', target, mode], { sandbox: true, omitLocal });
+    try {
+      assert.equal(result.code, code, result.out);
+      if (code === 2) {
+        assert.equal(result.fileCalls, 0);
+        assert.deepEqual(result.changes, []);
+      } else {
+        const next = JSON.parse(readFileSync(result.manifestPath, 'utf8'));
+        assert.equal(next.ref, target);
+        assert.deepEqual(next.files, Object.fromEntries(Object.entries(files).filter(([rel]) => rel !== omitLocal)));
+        assert.equal(result.changes.length, 2, '只更新清单和来源声明');
+      }
+    } finally {
+      rmSync(result.sandboxRoot, { recursive: true, force: true });
+    }
+  }
 });
 
 test('固定提交：单次枚举、重试仍指向同一正文，不得用本地副本掩盖差异', () => {
