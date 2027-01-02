@@ -16,7 +16,7 @@ import { fileURLToPath } from 'node:url';
 
 import { ARCHIVED_CARD_PATCH_ID, DRAWER_PATCH_ID, injectResponsiveCss, RESPONSIVE_CSS, RESPONSIVE_STYLE_ID } from '../lib/board-responsive.js';
 import { MARKDOWN_TABLE_PATCH_ID } from '../lib/board-markdown.js';
-import { buildBoard, buildBoardFromRoots, buildInlineData, noteCacheStats, parseNote, scanNotes } from '../lib/board.js';
+import { buildBoard, buildBoardFromRoots, buildInlineData, hasAgentNotes, noteCacheStats, parseNote, scanNotes } from '../lib/board.js';
 import { firstLines, isInside, registerBoardRoutes, renderNoticePage, revisionOf } from '../lib/board-route.js';
 import { clearGitProbeCache, listGitChildren, originOf, resolveNotesRoots } from '../lib/notes.js';
 
@@ -1156,6 +1156,22 @@ test('board: 多个 worktree 的笔记合并，当前工作树优先', () => {
   }
 });
 
+test('board: 多根中一处不可读时拒绝残缺快照，自动策略仍可宽容探测', t => {
+  const { dir, root } = makeRepo([
+    { lifecycle: 'implemented', class: 'feature', file: '2026-01-01-x.md', body: noteBody() }
+  ]);
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const broken = join(dir, 'broken');
+  writeFileSync(broken, '普通文件');
+  assert.equal(hasAgentNotes(broken), false);
+  assert.throws(() => hasAgentNotes(broken, { strict: true }), { code: 'ENOTDIR' });
+  assert.throws(() => buildBoardFromRoots([root, broken]), { code: 'ENOTDIR' });
+  assert.throws(() => buildInlineData([broken, root]), { code: 'ENOTDIR' });
+  rmSync(broken);
+  assert.equal(hasAgentNotes(broken, { strict: true }), false);
+  assert.deepEqual(buildInlineData([root, broken]), buildInlineData([root]));
+});
+
 test('board: 全部根都不存在时 exists=false，不冒充「有树但空」', () => {
   const { dir } = makeRepo();
   try {
@@ -1262,10 +1278,9 @@ test('notes: resolveNotesRoots 在容器目录下真的排除别人的仓库', (
   }
 });
 
-test('board-route: /status 回「这个仓库在用笔记吗」，且恒 200', async () => {
+test('board-route: /status 对正常判定和普通判据异常都回 200', async () => {
   /* 2026-11-12 起，看板 tab 由这条端点决定要不要出现（开关按钮已删除）。
-     它必须**恒 200**：「这个仓库没用笔记」是正常答案，不是错误 ——
-     回 4xx 会让前端把「没笔记」显示成「读不到」。 */
+     「这个仓库没用笔记」是正常答案，不能回 4xx。真实扫描失败另由 HTTP 用例验证。 */
   const handlers = [];
   const ctx = ctxWithWebServer((route) => { handlers.push(route); });
 

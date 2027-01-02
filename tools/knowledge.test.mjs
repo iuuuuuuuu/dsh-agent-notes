@@ -1,10 +1,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { queryNotes } from '../lib/knowledge.js';
-import { buildInlineData, noteCacheStats } from '../lib/board.js';
+import { buildInlineData, hasAgentNotes, noteCacheStats, parseNote } from '../lib/board.js';
 import { inspectMarkdown, markdownCacheStats } from '../lib/health.js';
 import { execFileSync } from 'node:child_process';
 import { setImmediate as flush } from 'node:timers/promises';
@@ -18,10 +18,13 @@ function setup(t) {
   const repoRoot = mkdtempSync(join(tmpdir(), 'an-knowledge-'));
   t.after(() => rmSync(repoRoot, { recursive: true, force: true }));
   const root = join(repoRoot, '.agents', 'notes');
-  function note(id, title, text) {
+  function write(id, contents) {
     const path = join(root, id);
     mkdirSync(dirname(path), { recursive: true });
-    writeFileSync(path, [
+    writeFileSync(path, contents);
+  }
+  function note(id, title, text) {
+    write(id, [
       `# Agent Note: ${title}`, '', `Status: ${id.split('/')[0]}`, '',
       '## Problem', '场景需要', '', '## Decision', '', text, '',
       '## Alternatives considered', '替代项', '', '## Consequences', '后果内容', ''
@@ -32,8 +35,33 @@ function setup(t) {
     assert.deepEqual(JSON.parse(JSON.stringify(value)), value, '工具结果必须可无损 JSON 往返');
     return value;
   };
-  return { root, repoRoot, note, run };
+  return { root, repoRoot, note, run, write };
 }
+
+test('可见性：没有宿主和第三方依赖时入口可加载，两种状态探测均不解析正文', t => {
+  const { note, root, repoRoot } = setup(t);
+  note(first, '可见', '正文');
+  cpSync(join(import.meta.dirname, '..', 'lib'), join(repoRoot, 'lib'), { recursive: true });
+  writeFileSync(join(repoRoot, 'package.json'), JSON.stringify({ type: 'module' }));
+  execFileSync(process.execPath, ['--input-type=module', '-e', [
+    "import assert from 'node:assert/strict';",
+    "import { apply } from './lib/index.js';",
+    "import { hasAgentNotes } from './lib/board.js';",
+    "import { projectUsesNotes } from './lib/project-skill.js';",
+    "assert.equal(typeof apply, 'function');",
+    'const root = process.argv[1];',
+    'assert.equal(hasAgentNotes(root), true);',
+    'assert.equal(hasAgentNotes(root, { strict: true }), true);',
+    'assert.equal(projectUsesNotes(process.cwd(), () => [root]), true);'
+  ].join('\n'), root], { cwd: repoRoot, windowsHide: true });
+  assert.equal(hasAgentNotes(root), true);
+  assert.equal(buildInlineData(root)[0].decision, '正文', '轻量缓存能升级为完整解析结果');
+  const file = join(root, first);
+  assert.equal(hasAgentNotes(file), false);
+  assert.throws(() => hasAgentNotes(file, { strict: true }), { code: 'ENOTDIR' });
+  assert.throws(() => buildInlineData([root, file]), { code: 'ENOTDIR' });
+  assert.deepEqual(buildInlineData(join(repoRoot, 'missing')), []);
+});
 
 test('检索：多词同篇命中、标题优先、分页与生命周期过滤，原文不进列表', t => {
   const { note, run } = setup(t);
@@ -74,6 +102,65 @@ test('读取：仅按已知 id；不把围栏当章节，码点分页可重组',
   for (const id of ['../secret.md', '/etc/passwd', './' + first]) assert.equal(run('read', { id }).ok, false);
 });
 
+test('分节：看板、检索、读取和诊断共用真实顶层标题，否决优先展示决定而非先出现的提案', t => {
+  const { root, run, write } = setup(t);
+  const id = 'rejected/feature/2026-01-01-review.md';
+  const problem = ['问题正文', '', '~~~md', '## Proposal', '示例提案', '## Decision', '示例决定', '~~~'].join('\r\n');
+  const decision = ['决定首段😀', '', '```md', '## 影响', '```', '', '    ## 决策', '', '> ## 问题', '',
+    '<!--', '## 提案', '-->', '', '决定末段'].join('\r\n');
+  const raw = [
+    '\uFEFF# Agent Note: 复盘😀', '', '状态：已否决 — 结论摘要', '',
+    '   ## 问题（动机） ###', problem, '', '## Proposal', '原始提案', '',
+    '  ## Decision（说明） ##', decision, '', '## 备选方案', '替代项', '', '## 影响', '收益与代价'
+  ].join('\r\n');
+  write(id, raw);
+  const [row] = buildInlineData([root]);
+  assert.equal(row.title, '复盘😀');
+  assert.equal(row.status, '已否决 — 结论摘要');
+  assert.equal(row.problem, problem);
+  assert.equal(row.decision, decision);
+  assert.equal(row.alternatives, '替代项');
+  assert.equal(row.consequences, '收益与代价');
+  assert.equal(row.rawBody, raw);
+  assert.deepEqual(parseNote(raw).sections, ['问题（动机）', 'Proposal', 'Decision（说明）', '备选方案', '影响']);
+  assert.equal(run('search', { lifecycle: 'rejected' }).items[0].decision, decision.replace(/\s+/g, ' '));
+  const read = section => run('read', { id, section }).content;
+  for (const name of ['decision', '决策', '决定', 'Decision（说明）']) assert.equal(read(name), decision);
+  for (const name of ['Proposal', '提案', '提议', '方案']) assert.equal(read(name), '原始提案');
+  assert.equal(read('problem'), problem);
+  assert.equal(read('Alternatives considered'), '替代项');
+  assert.equal(read('consequences'), '收益与代价');
+  assert.deepEqual(run('health').counts, {});
+});
+
+test('分节：中文决定和提案互不反取；只在提议阶段兼容取提案，否决无决定时取否决理由', t => {
+  const { root, run, write } = setup(t);
+  write(first, '# Agent Note: 中文\n\n状态：已实现\n\n## 问题\n原因\n\n## 决定\n已选定\n\n## 结果与代价\n代价');
+  assert.equal(buildInlineData(root)[0].decision, '已选定');
+  assert.equal(run('read', { id: first, section: 'decision' }).content, '已选定');
+  assert.equal(run('read', { id: first, section: '提案' }).ok, false);
+  assert.equal(run('read', { id: first, section: 'Proposal' }).ok, false);
+  const draft = 'proposed/feature/2025-12-01-proposal.md';
+  write(draft, '# Agent Note: 提案\n\nStatus: proposed\n\n## 提议\n方案\n\n## 验收标准（行为）\n通过\n\n## Risks\n风险点');
+  assert.equal(run('read', { id: draft, section: 'acceptance criteria' }).content, '通过');
+  assert.equal(run('read', { id: draft, section: '风险' }).content, '风险点');
+  for (const [lifecycle, status, expected] of [
+    ['proposed', 'Status: proposed', '原提案'],
+    ['rejected', 'Status: rejected — 成本过高', '成本过高'],
+    ['rejected', '状态：已否决 — 不兼容', '不兼容'],
+    ['rejected', 'Status: rejected', undefined],
+    ['implemented', 'Status: implemented', undefined],
+    ['archived', 'Status: archived', undefined]
+  ]) {
+    const id = `${lifecycle}/feature/2026-01-02-choice.md`;
+    write(id, `# Agent Note: 试验\n\n${status}\n\n## 问题\n原因\n\n## 方案 (内容)\n原提案`);
+    assert.equal(buildInlineData(root).find(n => n.id === id).decision, expected ?? '');
+    assert.equal(run('search', { lifecycle }).items.find(n => n.id === id).decision, expected);
+    assert.equal(run('read', { id, section: '决定' }).content, expected);
+    assert.equal(run('read', { id, section: '提案' }).content, '原提案');
+  }
+});
+
 test('关联：明确仓库路径优先于主题；拒绝目录外路径、归档、围栏、公共词与空输入', t => {
   const { note, run } = setup(t);
   note(first, '规则', '见 `src/Widget.ts:4` 和 [代码](../../../../lib/entry.ts#L2)。');
@@ -91,6 +178,91 @@ test('关联：明确仓库路径优先于主题；拒绝目录外路径、归�
   for (const file of ['../foo.js', '/foo.js', 'C:\\foo.js', './a/../b', 'a\\..\\foo']) {
     assert.equal(run('related', { files: [file] }).ok, false);
   }
+});
+
+test('源码关联：行内式及有定义的参考式只认目标，忽略显示路径、孤立定义与外链', t => {
+  const { note, root, repoRoot, run } = setup(t);
+  note(first, '映射', [
+    '[src/display.ts](../../../../src/real.ts#L2) [`src/false.ts`][Ref] [src/external.ts](https://example.org/x.ts)',
+    '[src/alias.ts][] [src/short.ts] [src/bad.ts](%ZZ.ts) [src/outer.ts](../../../../../outside.ts)',
+    '', '[ref]: ../../../../src/%E4%B8%AD%E6%96%87%20entry.ts?raw=1#L4', '[REF]: ../../../../src/second.ts',
+    '[src/alias.ts]: ../../../../src/collapsed.ts', '[src/short.ts]: ../../../../src/shortcut.ts',
+    '[unused]: ../../../../src/ignored.ts'
+  ].join('\n'));
+  const targets = ['src/real.ts', 'src/中文 entry.ts', 'src/collapsed.ts', 'src/shortcut.ts'];
+  const data = inspectMarkdown(buildInlineData(root)[0], { root, repoRoot });
+  assert.deepEqual(data.sources, new Set(targets));
+  assert.deepEqual(data.explicit, new Set(targets));
+  for (const target of targets) {
+    assert.equal(run('related', { files: [target] }).items[0].score, 100);
+  }
+  const files = ['src/display.ts', 'src/false.ts', 'src/external.ts', 'src/alias.ts', 'src/short.ts', 'src/ignored.ts'];
+  assert.equal(run('related', { files }).total, 0);
+  assert.equal(run('assess', { files }).recommendation, 'create');
+  assert.equal(run('health').counts['missing-source'], targets.length);
+  note(second, '目标含转义', '[显示][ref] [另一处](../../../../src/part\\(a\\).ts)\n\n[ref]: ../../../../src/a&amp;b.ts');
+  for (const target of ['src/a&b.ts', 'src/part(a).ts']) {
+    assert.equal(run('related', { files: [target] }).items[0]?.id, second, target);
+  }
+});
+
+test('看板正式关系：与单文件关联门禁对齐，行内相对链接解码一次，代码与参考式不建边', t => {
+  const { note, root, write, run } = setup(t);
+  const old = 'implemented/process/2026-01-01-old.md';
+  const space = 'implemented/feature/2026-01-02-有 空格.md';
+  const example = 'implemented/process/2026-01-03-example.md';
+  const source = 'implemented/process/2026-01-04-source.md';
+  for (const id of [old, space]) note(id, '目标', '正文');
+  write('implemented/process/2026-01-02-not-a-note.md', '# 其他文档');
+  note('implemented/process/README.md', '目录说明', '正文');
+  note(example, '不应建边', [
+    '  \t[例子](2026-01-01-old.md)', '',
+    '>     [例子](2026-01-01-old.md)', '',
+    '\\\\`[例子](2026-01-01-old.md)`', '',
+    '[例子\\](2026-01-01-old.md)', '',
+    '[例子](%ZZ/../2026-01-01-old.md)', '',
+    '[例子](%2F2026-01-01-old.md)', '',
+    '[例子](file%3A/../2026-01-01-old.md)', '',
+    '[例子](%5C/../2026-01-01-old.md)', '',
+    '冲突 [不是笔记](2026-01-02-not-a-note.md) [无日期](README.md)', '',
+    '    [例子](2026-01-01-old.md)', '', '\t[例子](2026-01-01-old.md)', '',
+    '> > ~~~md', '> > [例子](2026-01-01-old.md)', '> > ~~~', '',
+    '> ```md', '> [例子](2026-01-01-old.md)', '> ```', '',
+    '\\[例子](2026-01-01-old.md) ![例子](2026-01-01-old.md) `[例子](2026-01-01-old.md)`',
+    '<!-- [例子](2026-01-01-old.md) -->', '', '[例子][id]', '', '[id]: 2026-01-01-old.md', '',
+    '[二次解码](../feature/2026-01-02-有%2520空格.md) [坏编码](bad%ZZ.md)'
+  ].join('\n'));
+  note(source, '应当建边', [
+    '> 见 [同批](../feature/2026-01-02-有%20空格.md#决策)',
+    '> ~~~md', '> 示例', '> ~~~', '[正文](2026-01-01-old.md)',
+    '[重复](<../feature/2026-01-02-有 空格.md#决策> "标题")',
+    '[归一后自身](./2026-01-04-source.md#决策)'
+  ].join('\n'));
+  note(second, '编码中文', '[同批](2026-01-02-%E6%9C%89%20%E7%A9%BA%E6%A0%BC.md?from=here#决策)');
+  const valid = [
+    '> ```md\n> 未闭合的引用围栏\n\n[正文](2026-01-01-old.md)',
+    '\\![正文](2026-01-01-old.md)',
+    '\\\\[正文](2026-01-01-old.md)'
+  ].map((text, index) => {
+    const id = `implemented/process/2026-01-05-valid-${index}.md`;
+    note(id, '非图片与转义', text);
+    return id;
+  });
+  const rows = buildInlineData(root);
+  const links = id => rows.find(row => row.id === id).outLinks;
+  for (const id of valid) assert.deepEqual(links(id), [old], id);
+  assert.deepEqual(links(example), []);
+  assert.deepEqual(links(source), [space, old]);
+  assert.deepEqual(links(second), [space]);
+  assert.equal(run('health').counts.conflict, undefined, '说明文档不是笔记关系的目标');
+  assert.ok(rows.some(row => row.id.endsWith('/README.md')));
+  assert.ok(rows.some(row => row.id.endsWith('/2026-01-02-not-a-note.md')));
+
+  const peer = setup(t);
+  const target = 'implemented/feature/2026-01-06-peer.md';
+  peer.write(target, '\uFEFF# Agent Note：\t来自另一棵树\r\n\r\nStatus: implemented');
+  note(first, '跨根', '[同目录](./2026-01-06-peer.md#说明)');
+  assert.deepEqual(buildInlineData([root, peer.root]).find(row => row.id === first).outLinks, [target]);
 });
 
 test('检索：共享看板原文，复用解析特征且独立重查源码与仓库根', t => {
@@ -320,6 +492,25 @@ test('提醒：切换、卸载和显式关闭使未发送的提醒失效；注�
   emit(switching.registered, 'worktree/session-changed', switching.session);
   await flush();
   assert.equal(switching.messages.length, 0);
+});
+
+test('提醒：批量精确命中先比较否决、取代、兼容性，再比较覆盖数；普通关联仍按得分', t => {
+  const { note, run } = setup(t);
+  const rejected = 'rejected/testing/2025-01-01-rejected.md';
+  const weak = 'rejected/testing/2025-01-01-widget.md';
+  const compat = 'implemented/feature/2025-01-03-compat.md';
+  const files = ['src/widget.ts', 'src/b.ts', 'src/c.ts', 'src/d.ts'];
+  note(first, '普通', files.map(path => '`' + path + '`').join(' '));
+  note(second, '取代旧版', '`src/b.ts`');
+  note(rejected, '否决', '`src/c.ts`');
+  note(weak, 'Widget', '只在标题出现');
+  note(compat, '兼容性', '`src/b.ts` `src/c.ts`');
+  const ids = forReminder => run('related', { files, forReminder }).items.map(item => item.id);
+  assert.deepEqual(ids(false), [first, compat, second, rejected, weak]);
+  assert.deepEqual(ids(true), [rejected, second, compat, first, weak]);
+  const fewer = 'implemented/testing/2025-01-04-fewer.md';
+  note(fewer, '普通三项', '`src/b.ts` `src/c.ts` `src/d.ts`');
+  assert.deepEqual(ids(true), [rejected, second, compat, first, fewer, weak]);
 });
 
 test('提醒：先从全部精确匹配中选出被否决的决定，不被关联结果的第一页截断', async t => {

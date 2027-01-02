@@ -190,7 +190,21 @@ test('board frame: 真实浏览器区分空文档与已渲染看板，恢复后�
         await page.evaluate(() => { frame.style.display = ''; });
         await page.waitForFunction(() => frame.contentWindow.__agentNotesLive.phase === 'error');
         assert.equal((await snapshot()).revision, first.revision);
+        // 即便另一棵工作树仍可读，也不能用部分扫描的结果替换已经打开的正文。
+        rmSync(roots[0], { recursive: true });
+        writeFileSync(roots[0], '不是笔记目录');
         offline = false;
+        await page.evaluate(() => frame.contentWindow.dispatchEvent(new Event('focus')));
+        await page.waitForFunction(() => frame.contentWindow.__agentNotesLive.error === 'HTTP 500');
+        const failed = await snapshot();
+        assert.match(failed.status, /同步失败，将自动重试/);
+        assert.equal(failed.revision, first.revision);
+        assert.equal(failed.applied, first.applied);
+        assert.deepEqual(failed.labels, opened.labels);
+        assert.equal(failed.title, opened.title);
+        assert.equal(failed.source, opened.source);
+        assert.ok(await page.evaluate(() => !!frame.contentDocument.querySelector('#drawer-console.open')));
+        rmSync(roots[0]);
         await page.evaluate(() => frame.contentWindow.dispatchEvent(new Event('focus')));
         await page.waitForFunction(() => frame.contentWindow.__agentNotesLive.applied === 2);
         const updated = await snapshot();
