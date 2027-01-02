@@ -374,6 +374,7 @@ test('sync-upstream: --auto 在 ref 未变但文件被改时也要纠正', async
   try {
     /* 只拷跑脚本所需的最小集合。 */
     cpSync('tools/sync-upstream.mjs', join(dir, 'tools', 'sync-upstream.mjs'));
+    cpSync('lib/file-batch.js', join(dir, 'lib', 'file-batch.js'));
     cpSync('tools/upstream-manifest.json', join(dir, 'tools', 'upstream-manifest.json'));
     cpSync('skills/agent-notes', join(dir, 'skills', 'agent-notes'), { recursive: true });
 

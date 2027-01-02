@@ -22,9 +22,10 @@
  */
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { existsSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { applyPlan, currentFile } from '../lib/file-batch.js';
 
 const PACKAGE_ROOT = fileURLToPath(new URL('..', import.meta.url));
 
@@ -532,9 +533,9 @@ async function fetchDirectoryReader(ref) {
 }
 
 /**
- * 计算文本的 SHA-256。
+ * 计算实际比对字节的 SHA-256。
  *
- * @param {string} text 内容。
+ * @param {string | Buffer} text 内容。
  * @returns {string} `sha256:<hex>`。
  */
 function digest(text) {
@@ -851,21 +852,24 @@ async function main() {
       report.push({ rel, status: 'upstream-missing' });
       continue;
     }
-    const local = targetPath(rel);
-    const current = existsSync(local) ? readFileSync(local, 'utf8') : undefined;
-    const remoteDigest = digest(remote);
-    manifest.files[rel] = remoteDigest;
+    const path = targetPath(rel);
+    const current = currentFile(PACKAGE_ROOT, path);
+    manifest.files[rel] = digest(remote);
+    if (current && digest(current) === manifest.files[rel]) {
+      report.push({ rel, status: 'same' });
+      continue;
+    }
 
-    if (current === undefined) report.push({ rel, status: 'new', remoteDigest, remote });
-    else if (digest(current) === remoteDigest) report.push({ rel, status: 'same', remoteDigest });
+    // 预览后的写入必须同时认准已读到的原件和已算出摘要的新内容。
+    const file = { path, current, content: remote };
+    if (!current) report.push({ rel, status: 'new', file });
     else {
-      const currentLines = current.split('\n').length;
+      const currentLines = current.toString('utf8').split('\n').length;
       const remoteLines = remote.split('\n').length;
       report.push({
         rel,
         status: 'changed',
-        remoteDigest, remote,
-        localDigest: digest(current),
+        file,
         localLines: currentLines,
         remoteLines: remoteLines,
         delta: remoteLines - currentLines
@@ -930,16 +934,11 @@ async function main() {
     return;
   }
 
-  // 只写已核对并记录摘要的正文。再次下载可能换回另一份内容，清单与落盘就不一致。
-  for (const entry of [...changed, ...added]) {
-    const local = targetPath(entry.rel);
-    withWrites(`写入上游副本 ${entry.rel}`, () => {
-      mkdirSync(dirname(local), { recursive: true });
-      writeFileSync(local, entry.remote, 'utf8');
-    });
-    console.log(`  ✔ 已更新 ${entry.rel}`);
-  }
-  withWrites('记录同步 ref', () => writeManifest(manifest, ref));
+  const updates = [...changed, ...added];
+  withWrites('合并上游副本和同步记录', () => {
+    commitSync(manifest, ref, PACKAGE_ROOT, updates.map(entry => entry.file));
+  });
+  for (const entry of updates) console.log(`  ✔ 已更新 ${entry.rel}`);
   console.log('\n合并完成。请重跑测试与故障注入确认门禁仍可信。');
 }
 
@@ -977,15 +976,27 @@ function readManifest(packageRoot = PACKAGE_ROOT) {
  *   测试就会把真实的两份数据文件写坏（本轮变异时真的发生过）。
  */
 export function writeManifest(manifest, ref, packageRoot = PACKAGE_ROOT) {
-  /* 闸门放在**第一行**：本函数一进来就写盘，任何调用方忘了包 withWrites()
-     都会在这里抛错，而不是先写坏 manifest 再说。 */
   assertWritesAllowed('写 tools/upstream-manifest.json 与 upstream.json');
-  const manifestFile = join(packageRoot, 'tools', 'upstream-manifest.json');
-  mkdirSync(dirname(manifestFile), { recursive: true });
-  writeFileSync(manifestFile, `${JSON.stringify(manifest, null, 2)}\n`, 'utf8');
+  commitSync(manifest, ref, packageRoot, []);
+}
 
+/** 仅内部合并可携带已核对的正文；导出的记账入口不接收额外的写入路径。 */
+function commitSync(manifest, ref, packageRoot, files) {
+  assertWritesAllowed('写上游副本和同步记录');
+  const manifestFile = join(packageRoot, 'tools', 'upstream-manifest.json');
   const upstreamFile = join(packageRoot, 'upstream.json');
-  const previous = existsSync(upstreamFile) ? JSON.parse(readFileSync(upstreamFile, 'utf8')) : {};
+  const current = currentFile(packageRoot, upstreamFile);
+  let previous = {};
+  if (current) {
+    try {
+      previous = JSON.parse(current.toString('utf8'));
+    } catch (cause) {
+      throw new Error('无法解析 upstream.json，请先核对来源记录。', { cause });
+    }
+    if (!previous || typeof previous !== 'object' || Array.isArray(previous)) {
+      throw new Error('upstream.json 的来源记录必须是一个对象。');
+    }
+  }
 
   /* **保留本函数不负责的字段。**
      曾经的写法是白名单重建 next，只留 repository/path/ref/syncedAt/
@@ -1004,9 +1015,12 @@ export function writeManifest(manifest, ref, packageRoot = PACKAGE_ROOT) {
     syncedAt: new Date().toISOString(),
     fileCount: Object.keys(manifest.files).length
   };
-  const next = { ...previous, ...managed };
-
-  writeFileSync(upstreamFile, `${JSON.stringify(next, null, 2)}\n`, 'utf8');
+  const json = value => `${JSON.stringify(value, null, 2)}\n`;
+  applyPlan(packageRoot, [
+    ...files,
+    { path: manifestFile, current: currentFile(packageRoot, manifestFile), content: json(manifest) },
+    { path: upstreamFile, current, content: json({ ...previous, ...managed }) }
+  ]);
   console.log(`  已记录 tools/upstream-manifest.json 与 upstream.json`);
 }
 

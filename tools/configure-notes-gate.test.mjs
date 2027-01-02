@@ -383,7 +383,8 @@ function isolatedBundle(dir) {
   const source = join(pkg, 'skills', 'agent-notes');
   mkdirSync(join(pkg, 'skills'), { recursive: true });
   cpSync(SOURCE_SKILL, source, { recursive: true });
-  for (const file of ['tools/configure-notes-gate.mjs', 'lib/skill-plan.js', 'lib/skill.js', 'lib/vendored-patch.js']) {
+  for (const file of ['tools/configure-notes-gate.mjs', 'lib/skill-plan.js', 'lib/file-batch.js',
+    'lib/skill.js', 'lib/vendored-patch.js']) {
     const dest = join(pkg, file);
     mkdirSync(dirname(dest), { recursive: true });
     cpSync(join(ROOT, file), dest);

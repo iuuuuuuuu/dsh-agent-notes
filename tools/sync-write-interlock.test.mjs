@@ -127,6 +127,28 @@ test('sync-upstream: withWrites 透出返回值、异常照常冒泡，且退出
   );
 });
 
+test('sync-upstream: 来源记录无效时保留旧清单，修复后重试保留非受管字段', (t) => {
+  const root = tempRoot(t);
+  const source = join(root, 'upstream.json');
+  const manifest = join(root, 'tools', 'upstream-manifest.json');
+  const before = readFileSync(manifest);
+  const update = () => writeManifest({ files: { next: 'sha256:01' } }, 'main', root);
+  for (const invalid of ['{', 'null', '[]']) {
+    writeFileSync(source, invalid);
+    assert.throws(() => withWrites('刷新记录', update), /upstream[.]json|JSON/);
+    assert.deepEqual(readFileSync(manifest), before);
+    assert.equal(readFileSync(source, 'utf8'), invalid);
+    assert.throws(update, /零写入模式/);
+  }
+  const extra = { license: 'MIT', note: '来源说明', custom: { keep: true } };
+  writeFileSync(source, JSON.stringify(extra));
+  withWrites('重试', update);
+  const saved = JSON.parse(readFileSync(source, 'utf8'));
+  assert.equal(saved.ref, 'main');
+  for (const [key, value] of Object.entries(extra)) assert.deepEqual(saved[key], value);
+  assert.deepEqual(JSON.parse(readFileSync(manifest, 'utf8')).files, { next: 'sha256:01' });
+});
+
 test('sync-upstream: 嵌套 withWrites 结束后外层仍保有写入许可（内层不许关掉外层的窗口）', (t) => {
   /* CodeRabbit 在 PR #33 指出的真缺陷：内层 finally 若无条件置 false，
      外层回调剩下的写盘会抛「当前处于零写入模式」—— 调用方明明还在自己的
