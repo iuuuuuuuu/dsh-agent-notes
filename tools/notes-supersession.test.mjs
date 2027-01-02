@@ -67,11 +67,12 @@ function makeRepo() {
  *
  * @param {string} dir 仓库目录。
  * @param {string[]} [args] 额外参数。
+ * @param {string} [cwd] 调用脚本的工作目录，默认从仓库根调用。
  * @returns {{ code: number, out: string }} 结果。
  */
-function run(dir, args = []) {
+function run(dir, args = [], cwd = dir) {
   const r = spawnSync(NODE, [join(dir, 'tools', 'notes-supersession.mjs'), ...args], {
-    cwd: dir, encoding: 'utf8', windowsHide: true, env: { ...process.env }
+    cwd, encoding: 'utf8', windowsHide: true, env: { ...process.env }
   });
   return { code: r.status ?? -1, out: `${r.stdout ?? ''}${r.stderr ?? ''}` };
 }
@@ -91,10 +92,36 @@ function stageNote(dir, rel, body) {
 }
 
 /** 用同一批实物分别验证索引和提交区间；只在临时仓库里提交。 */
-function runBoth(dir) {
-  const staged = run(dir);
+function runBoth(dir, cwd = dir) {
+  const staged = run(dir, [], cwd);
   execFileSync('git', ['commit', '-q', '-m', 'check relations'], { cwd: dir, windowsHide: true });
-  return [staged, run(dir, ['--range', 'HEAD~1..HEAD'])];
+  return [staged, run(dir, ['--range', 'HEAD~1..HEAD'], cwd)];
+}
+
+for (const declared of [false, true]) {
+  test(`supersession: diff.relative 开启时从子目录${declared ? '核对新增笔记数' : '逐篇报告缺失声明'}`, () => {
+    const dir = makeRepo();
+    try {
+      const cwd = join(dir, '客户端', '测试 入口');
+      mkdirSync(cwd, { recursive: true });
+      execFileSync('git', ['config', 'diff.relative', 'true'], { cwd: dir, windowsHide: true });
+      const notes = [
+        ['.agents/notes/implemented/process/2026-02-01-新 流程.md', '[旧](2026-01-01-old.md)'],
+        ['.agents/notes/implemented/feature/2026-02-02-入口.md', 'Independent: 新的客户端入口']
+      ];
+      for (const [path, relation] of notes) stageNote(dir, path, HEADER + (declared ? relation : ''));
+      for (const { code, out } of runBoth(dir, cwd)) {
+        assert.equal(code, declared ? 0 : 1, out);
+        if (declared) {
+          assert.ok(out.includes(`：${notes.length} 篇新笔记`), out);
+        } else {
+          for (const [path] of notes) assert.ok(out.includes(path), `${path} 未被点名：${out}`);
+        }
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 }
 
 test('supersession: 新增笔记没声明关系 → 必须红', () => {
@@ -195,6 +222,12 @@ test('supersession: 正文接受中文编码、空格和锚点，引用及围栏
     '> ```md\n> 未闭合的引用围栏\n\n[正文](2026-01-01-old.md)',
     '- 复核依据：\n  - 与既有决定一致：\n    [旧](2026-01-01-old.md)',
     '- ```md\n  示例\n  ```\n[旧](2026-01-01-old.md)',
+    '- > 见 [旧](2026-01-01-old.md)',
+    '- > `未闭合的标记\n  >\n  > [旧](2026-01-01-old.md)`',
+    '- 正文\n  - 见下\n\n    > [旧](2026-01-01-old.md)',
+    '- > ```md\n  > 示例\n  > ```\n  > [旧](2026-01-01-old.md)',
+    '- > ~~~md\n  > 未闭合\n  [旧](2026-01-01-old.md)',
+    '- > ~~~md\n  > 未闭合\n- [旧](2026-01-01-old.md)',
     '\\![正文](2026-01-01-old.md)', '\\\\[正文](2026-01-01-old.md)'
   ];
   try {
@@ -220,6 +253,12 @@ test('supersession: 缩进、引用围栏、转义、非正文声明与无效编
     nestedFence: `> > ~~~md\n> > ${link}\n> > ~~~`,
     listFence: '- ```md\n  ' + link + '\n  ```',
     nestedListFence: `- 示例：\n  - ~~~md\n    ${link}\n    ~~~`,
+    listQuote: `- > ~~~md\n  > ${link}\n  > ~~~`,
+    listQuoteTicks: '- > ```md\n  > ' + link + '\n  > ```',
+    nestedListQuote: `- 示例：\n  - 引文：\n\n    > ~~~md\n    > ${link}\n    > ~~~`,
+    quoteListQuote: `> 1. > ~~~md\n>    > ${link}\n>    > ~~~`,
+    quotedMarkerInCode: `- > ~~~md\n  > > ~~~\n  > ${link}\n  > ~~~`,
+    listQuoteReason: '- > Independent: 仅示例', listQuoteIndent: `- >     ${link}`,
     listCode: `- 示例：\n\n      ${link}`,
     quotedReason: '> Independent: 这是引文', comment: '<!--\nIndependent: 这是注释\n-->',
     codeReason: '``示例\nIndependent: 这是代码\n``',
@@ -240,6 +279,37 @@ test('supersession: 缩进、引用围栏、转义、非正文声明与无效编
     for (const { code, out } of runBoth(dir)) {
       assert.equal(code, 1, out);
       assert.deepEqual(paths.filter(path => !out.includes(path)), [], '所有反例必须在诊断中逐篇列出');
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('supersession: 说明与翻译旁挂无需声明，其他新增文件仍逐篇检查', () => {
+  const dir = makeRepo();
+  const root = '.agents/notes';
+  const guides = [
+    `${root}/README.md`, `${root}/使用说明.md`, `${root}/implemented/AGENTS.md`,
+    `${root}/implemented/CLAUDE.md`, `${root}/archived/AGENTS.md`,
+    `${root}/implemented/process/2026-01-01-old.zh.md`,
+    '决策/archived/process/2026-01-01-old.zh.md', '决策/implemented/CLAUDE.md'
+  ];
+  const checked = [
+    `${root}/implemented/README.md`, `${root}/implemented/process/AGENTS.md`,
+    `${root}/archived/CLAUDE.md`, '决策/implemented/process/2026-01-03-new.md'
+  ];
+  try {
+    stageNote(dir, CONFIG, JSON.stringify({ noteDirs: [root, './决策/'] }));
+    for (const path of guides) stageNote(dir, path, '目录说明或翻译');
+    const onlyGuides = run(dir);
+    assert.equal(onlyGuides.code, 0, onlyGuides.out);
+    assert.match(onlyGuides.out, /没有新增笔记/);
+
+    for (const path of checked) stageNote(dir, path, HEADER);
+    for (const { code, out } of runBoth(dir)) {
+      assert.equal(code, 1, out);
+      for (const path of checked) assert.ok(out.includes(path), out);
+      for (const path of guides) assert.ok(!out.includes(path), out);
     }
   } finally {
     rmSync(dir, { recursive: true, force: true });

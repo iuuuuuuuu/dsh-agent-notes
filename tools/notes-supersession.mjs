@@ -193,8 +193,13 @@ function loadNoteDirs(revision) {
  * @returns {boolean} 是否笔记。
  */
 function isNote(path, noteDirs) {
-  if (!path.endsWith('.md')) return false;
-  return noteDirs.some(dir => relativeToNotes(path, dir));
+  if (!path.endsWith('.md') || path.endsWith('.zh.md')) return false;
+  return noteDirs.some(dir => {
+    const rel = relativeToNotes(path, dir);
+    // 根层是说明区。生命周期仅排除约定的目录说明，不按文件名猜测其余新增项。
+    if (!rel.includes('/') || rel === 'archived/AGENTS.md') return false;
+    return !/^(?:implemented|proposed|rejected)\/(?:AGENTS|CLAUDE)\.md$/.test(rel);
+  });
 }
 
 /**
@@ -213,42 +218,49 @@ function isDraft(path, noteDirs) {
 
 /** 只取正文中的行内链接；门禁单文件分发，和看板用同一组语法样本验证。 */
 function relationText(text) {
+  const quote = /^ {0,3}>[ \t]?/;
+  const item = /^ {0,3}(?:[-+*]|\d{1,9}[.)])(?: {1,4}(?! )|[ \t])/;
+  const containers = []; // 从外到内：引文记 >，列表记相对父层的续行缩进。
   let fence;
-  let quoteDepth = 0;
-  const listIndents = [];
   const prose = text.split(/\r\n?|\n/).map((line) => {
-    // 仅为判断代码区拆标记。正文保留原行，不能把引文或列表里的 Independent: 提升为声明。
-    const quote = /^(?: {0,3}>[ \t]?)*/.exec(line)[0];
-    const depth = quote.split('>').length - 1;
-    if (fence && depth > quoteDepth) return ''; // 围栏内的 > 只是示例。
-    if (depth !== quoteDepth) {
-      quoteDepth = depth;
-      listIndents.length = 0;
-      fence = undefined; // 未闭合的围栏随引用块结束。
+    // 续行先匹配已有容器。列表可跨空行；离开引文或列表时，未闭合的围栏也随之结束。
+    let content = line;
+    let level = 0;
+    for (const prefix of containers) {
+      if (prefix === '>') {
+        const marker = quote.exec(content);
+        if (!marker) break;
+        content = content.slice(marker[0].length);
+      } else if (content.startsWith(prefix)) {
+        content = content.slice(prefix.length);
+      } else if (content.trim()) break;
+      level += 1;
+    }
+    if (level < containers.length) {
+      containers.length = level;
+      fence = undefined;
     }
 
-    // 以列表项的内容列为基准：嵌套列表的四格续行不是独立缩进代码。
-    const body = line.slice(quote.length);
-    if (!body.trim()) return '';
-    const spaces = /^ */.exec(body)[0].length;
-    while (listIndents.length && spaces < listIndents.at(-1)) listIndents.pop();
-    if (fence && listIndents.length < fence.level) fence = undefined;
-    const base = listIndents.at(-1) ?? 0;
-    const item = !fence && /^ {0,3}(?:[-+*]|\d{1,9}[.)])(?: {1,4}(?! )|[ \t])/.exec(body.slice(base));
-    if (item) listIndents.push(base + item[0].length);
-    const content = body.slice(listIndents.at(-1) ?? 0);
+    // `- >` 与 `> -` 的续行不同。围栏中的标记只是示例，不能再开启容器。
+    while (!fence) {
+      const quoted = quote.exec(content);
+      const marker = quoted ?? item.exec(content);
+      if (!marker) break;
+      containers.push(quoted ? '>' : ' '.repeat(marker[0].length));
+      content = content.slice(marker[0].length);
+    }
+    if (!content.trim()) return ''; // 引文中的空行也必须截断跨行的行内代码。
     const mark = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(content);
     if (fence) {
-      if (mark && mark[1].startsWith(fence.marker) && !mark[2].trim()) {
-        fence = undefined;
-      }
+      if (mark && mark[1].startsWith(fence) && !mark[2].trim()) fence = undefined;
       return '';
     }
     if (mark && !(mark[1][0] === '`' && mark[2].includes('`'))) {
-      fence = { level: listIndents.length, marker: mark[1] };
+      fence = mark[1];
       return '';
     }
     if (/^(?: {4}| {0,3}\t)/.test(content)) return '';
+    // 只为判断代码区拆标记，不能把引文或列表里的 Independent: 提升为正文声明。
     return line;
   }).join('\n');
   // 行内代码按等长反引号配对，允许折行但不跨空行。按出现顺序处理，避免把 `<!--` 当成注释。
@@ -332,7 +344,7 @@ const repoRoot = repoRootResult.out.trim();
  */
 function diffAdded(args) {
   const result = git([
-    'diff',
+    '-C', repoRoot, 'diff', // diff.relative 会滤掉调用目录以外的新增路径。
     '--no-ext-diff',
     '--no-textconv',
     '--no-renames',
