@@ -1094,6 +1094,74 @@ test('notes-coverage 快照：每个配置的笔记根都能配笔记、引用�
   }
 });
 
+const MIXED_NOTE_ROOTS = JSON.stringify({ noteDirs: ['docs/adr', './.agents/notes/'] });
+
+for (const [label, config] of [['默认', {}], ['显式配置', { [RULES_PATH]: MIXED_NOTE_ROOTS }]]) {
+  test(`notes-coverage 凭据：${label}的笔记根下，说明和译文只豁免自身，同批和 Note-Ref 都不能替代笔记`, () => {
+    const dir = makeRepoWithGate();
+    try {
+      // 让 .agents 本身属于源码目录，并预先提交一篇原文；有无对应原文的译文都不算。
+      const base = commitReal(dir, { ...config, '.agents/tool.js': 'run();', [DECISION]: NOTE }, '已有决策');
+      const paths = [
+        'README.md', '目录说明.md', 'implemented/AGENTS.md', 'implemented/CLAUDE.md',
+        'proposed/AGENTS.md', 'proposed/CLAUDE.md', 'rejected/AGENTS.md', 'rejected/CLAUDE.md',
+        'archived/AGENTS.md', 'archived/process/old.zh.md'
+      ].map(rel => `.agents/notes/${rel}`);
+      paths.push(DECISION.replace(/\.md$/, '.zh.md'));
+      const only = commitAndCheck(dir, Object.fromEntries(paths.map(path => [path, NOTE])));
+      assert.equal(only.code, 0, only.out);
+      assert.match(only.out, /未命中受管路径/);
+      const batch = commitAndCheck(dir, { 'lib/board.js': 'run();' });
+      commitReal(dir, {}, '同批只有说明和译文');
+
+      for (const [i, path] of paths.entries()) {
+        const message = `后续改动 ${i}\n\nNote-Ref: ${path}`;
+        const ref = commitWithMessage(dir, { 'lib/board.js': `run(${i});` }, message);
+        assert.equal(ref.code, 1, ref.out);
+        assert.match(ref.out, /Note-Ref 无效.*独立决策笔记/);
+        assert.ok(ref.out.includes(path), ref.out);
+        commitReal(dir, {}, message);
+      }
+      const history = gateOut(dir, ['--range', `${base}..HEAD`]);
+      for (const { code, out } of [batch, history]) {
+        assert.equal(code, 1, out);
+        assert.match(out, /lib\/board\.js/);
+      }
+      assert.ok(history.out.includes(`有 ${paths.length + 1} 个提交`), history.out);
+      for (const path of paths) assert.ok(history.out.includes(path), history.out);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+}
+
+test('notes-coverage 凭据：保留自定义扁平笔记，不按文件名或层数猜测目录指引', () => {
+  const dir = makeRepoWithGate();
+  try {
+    const base = commitReal(dir, { [RULES_PATH]: MIXED_NOTE_ROOTS }, '启用两个笔记根');
+    const paths = [
+      'docs/adr/0007-cache.md', '.agents/notes/implemented/README.md',
+      '.agents/notes/implemented/process/AGENTS.md', '.agents/notes/archived/CLAUDE.md'
+    ];
+    for (const [i, path] of paths.entries()) {
+      const batch = commitAndCheck(dir, { [path]: '# 缓存策略\n', 'lib/board.js': `run(${i});` });
+      assert.equal(batch.code, 0, batch.out);
+      assert.match(batch.out, /命中 1 个受管路径，且同批带了笔记/);
+      commitReal(dir, {}, '记录决定');
+      const message = `后续改动\n\nNote-Ref: ${path}`;
+      const ref = commitWithMessage(dir, { 'lib/board.js': `test(${i});` }, message);
+      assert.equal(ref.code, 0, ref.out);
+      assert.ok(ref.out.includes(`关联既有笔记 ${path}`), ref.out);
+      commitReal(dir, {}, message);
+    }
+    const history = gateOut(dir, ['--range', `${base}..HEAD`]);
+    assert.equal(history.code, 0, history.out);
+    for (const path of paths) assert.ok(history.out.includes(`关联既有笔记 ${path}`), history.out);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('notes-coverage 快照：Note-Ref 只认当时已有的笔记，不借用工作区和后续提交', () => {
   const dir = makeRepoWithGate();
   try {

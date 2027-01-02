@@ -227,14 +227,27 @@ function repoPath(value) {
   return rel === '..' || rel.startsWith('../') ? undefined : rel;
 }
 
+const DEFAULT_NOTE_DIR = '.agents/notes';
+
 function inNoteTree(path, noteDirs) {
   // 若明确把仓库根设为笔记根，仍须检查源码，不能豁免整个项目。
   return noteDirs.some(dir => dir === '.' ? path.endsWith('.md') : path.startsWith(`${dir}/`));
 }
 
+/** 目录豁免和决策凭据是两件事。同批改动与 Note-Ref 都只认快照里的普通 Markdown。 */
+function isDecisionNote(path, rules) {
+  if (!rules.markdown.has(path) || !inNoteTree(path, rules.noteDirs)) return false;
+  // 默认根与关联门禁排除相同的说明和译文；自定义根可以直接放扁平的 ADR。
+  if (!rules.noteDirs.includes(DEFAULT_NOTE_DIR) || !path.startsWith(`${DEFAULT_NOTE_DIR}/`)) return true;
+  const rel = path.slice(DEFAULT_NOTE_DIR.length + 1);
+  if (!rel.includes('/') || rel.endsWith('.zh.md') || rel === 'archived/AGENTS.md') return false;
+  return !/^(?:implemented|proposed|rejected)\/(?:AGENTS|CLAUDE)\.md$/.test(rel);
+}
+
 /** Note-Ref 不读工作区：未暂存的文件或后续提交才加入的文件不是既有笔记。 */
 function resolveNoteRef(value, rules) {
   const rel = repoPath(value.trim());
+  if (rel && isDecisionNote(rel, rules)) return { ok: true, path: rel };
   if (!rel || !inNoteTree(rel, rules.noteDirs)) {
     return { ok: false, reason: `Note-Ref 必须指向笔记目录 ${rules.noteDirs.join('、')} 下的笔记（收到 ${value.trim()}）` };
   }
@@ -242,7 +255,7 @@ function resolveNoteRef(value, rules) {
   if (!rules.markdown.has(rel)) {
     return { ok: false, reason: `Note-Ref 指向的笔记不存在或不是本次快照的普通文件（${rel}）` };
   }
-  return { ok: true, path: rel };
+  return { ok: false, reason: `目录说明或翻译旁挂不是独立决策笔记（${rel}）` };
 }
 
 /**
@@ -679,7 +692,7 @@ function rulesFor(revision) {
       rootSourceFiles: config.sourceDirs === undefined ? detectRootSourceFiles(tracked) : [],
       exemptFiles: [...DEFAULT_EXEMPT_FILES, ...(config.exemptFiles ?? [])],
       managedFiles: config.managedFiles ?? [],
-      noteDirs: config.noteDirs ?? ['.agents/notes'],
+      noteDirs: config.noteDirs ?? [DEFAULT_NOTE_DIR],
       markdown
     };
   } catch (error) {
@@ -800,7 +813,7 @@ if (configFlag >= 0) {
 
 function evaluate(files, rules) {
   const managed = files.filter(path => isManaged(path, rules));
-  const hasNote = files.some(path => rules.markdown.has(path) && inNoteTree(path, rules.noteDirs));
+  const hasNote = files.some(path => isDecisionNote(path, rules));
   return { managed, ok: managed.length === 0 || hasNote, stray: unclassifiedTopDirs(files, rules) };
 }
 
