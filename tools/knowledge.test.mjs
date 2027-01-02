@@ -381,6 +381,44 @@ function sessionBox(t, fixture, config = {}) {
   return { ...main, session, registered, result, command, create, sub, other };
 }
 
+test('源码关联：普通正文的中文路径和英文句点贯通工具与提醒，不采纳命令和示例', async t => {
+  const box = setup(t);
+  const targets = ['src/client.ts', 'src/入口.ts', '目录/index.ts', 'lib/core.ts'];
+  box.note(first, '加载策略', [
+    'See src/client.ts. 另见 src/入口.ts、目录/index.ts。',
+    '改动 lib/core.ts时检查兼容性。',
+    '运行 `node src/脚本.ts` 或 node --test tools/示例.test.ts。',
+    '[src/标签.ts](https://example.org/file.ts) 和 src/备份.ts.bak 不算。',
+    '```sh', 'src/代码块.ts', '```'
+  ].join('\n'));
+  box.note(first.replace('.md', '.zh.md'), '翻译', '只在译文中出现 src/旁挂.ts。');
+  const main = sessionBox(t, box);
+  const health = await main.call('health');
+  assert.equal(health.scanned, 1);
+  assert.deepEqual(health.items.map(row => row.detail), targets.map(path => `未找到引用文件：${path}`));
+  const before = markdownCacheStats();
+  for (const path of targets) {
+    const args = { files: [path] };
+    const result = await main.call('related', args);
+    assert.deepEqual(result.items.map(item => [item.id, item.score]), [[first, 100]]);
+    const advice = await main.call('assess', args);
+    assert.equal(advice.recommendation, 'update');
+    assert.equal(advice.targetId, first);
+  }
+  const ignored = ['src/脚本.ts', 'tools/示例.test.ts', 'src/标签.ts', 'src/备份.ts', 'src/代码块.ts', 'src/旁挂.ts'];
+  assert.equal((await main.call('related', { files: ignored })).total, 0);
+  const source = join(box.repoRoot, 'src', '入口.ts');
+  mkdirSync(dirname(source));
+  writeFileSync(source, 'export {};');
+  assert.deepEqual((await main.call('health')).counts, { 'missing-source': targets.length - 1 });
+  main.result('read', { file_path: 'src/入口.ts' }, { path: source });
+  await flush();
+  assert.equal(main.messages.length, 1);
+  assert.match(main.messages[0].content[0].text, /加载策略/);
+  assert.equal(markdownCacheStats().misses, before.misses);
+  assert.ok(markdownCacheStats().hits > before.hits);
+});
+
 test('真实接线：当前工作树独享五个工具，Git 含未跟踪和暂存，切换后旧引用作废', async t => {
   const box = setup(t);
   const { repoRoot, note } = box;

@@ -20,6 +20,8 @@ Status: implemented
 
 看板每次重新枚举，在进程内按绝对路径、设备、inode、大小和纳秒级 mtime、ctime 复用全文、小节与候选链接，按本轮可见标识过滤关系。返回的可变集合与缓存隔离。
 
+探测和完整扫描都在读正文前排除 `.zh.md` 翻译旁挂。主篇是唯一的笔记标识，指向译文的[相对链接](../bug-fix/2026-12-31-note-relations.md)归到主篇。只增改旁挂不改变计数或指纹；其他待修正文档仍在列表中。
+
 ## Alternatives considered
 
 - **首次请求一律重绘**可以不改首屏传输协议，也能补上加载间隙内的写入。但无改动的页面同样会重建列表，打断阅读，且无法省去第一次完整传输。
@@ -41,4 +43,4 @@ Status: implemented
 
 `node --test tools/board-frame.test.mjs` 在 Chromium 中验证加载间隙写入、暂停与恢复，并确认读盘失败后已打开的抽屉仍显示原文和来源，恢复后再切换副本。
 
-`node --test tools/board.test.mjs` 验证条数和权重淘汰、等长保留 mtime 的改写与替换、增删链接目标、工作树顺序和外部修改隔离。`noteCacheStats()` 仅提供进程内计数和权重。
+`node --test tools/board.test.mjs` 验证条数和权重淘汰、等长保留 mtime 的改写与替换、增删链接目标、翻译旁挂的计数与指纹、工作树顺序和外部修改隔离。`noteCacheStats()` 仅提供进程内计数和权重。

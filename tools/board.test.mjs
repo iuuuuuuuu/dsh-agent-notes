@@ -177,6 +177,26 @@ test('board: 链接按源文件定位，保留同目录、锚点与跨类引用�
   }
 });
 
+test('board: 翻译旁挂不单独建卡，链接仍归到主篇，保留待修正文档', t => {
+  const { dir, root } = makeRepo([
+    { lifecycle: 'implemented', class: 'feature', file: '2026-01-01-a.zh.md', body: noteBody('译文') }
+  ]);
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  assert.equal(hasAgentNotes(root), false);
+  assert.equal(buildBoard(root).total, 0);
+
+  const folder = join(root, 'implemented', 'feature');
+  writeFileSync(join(folder, 'README.md'), '# 说明');
+  writeFileSync(join(folder, '2026-01-01-a.md'), noteBody('主篇'));
+  writeFileSync(join(folder, '2026-01-02-b.md'), noteBody('引用') + '[翻译](2026-01-01-a.zh.md#决定)');
+  const rows = buildInlineData([root]);
+  assert.deepEqual(rows.map(row => row.id), [
+    'implemented/feature/2026-01-02-b.md', 'implemented/feature/2026-01-01-a.md', 'implemented/feature/README.md'
+  ]);
+  assert.equal(rows[1].title, '主篇');
+  assert.deepEqual(rows[0].outLinks, [rows[1].id]);
+});
+
 test('索引：条数与权重独立受限，淘汰后仍能重建全文', t => {
   const { maxEntries, maxBytes } = noteCacheStats();
   assert.ok(maxEntries >= 1024);
@@ -880,6 +900,12 @@ test('board-route: /data 端点返回数据 + revision，且 revision 随内容�
     // 同内容两次：指纹必须一致（否则页面会无谓重绘）
     const again = JSON.parse((await call('/agent-notes/data?session=x')).body);
     assert.equal(again.revision, p1.revision, '内容没变时 revision 必须稳定');
+
+    const before = noteCacheStats();
+    writeFileSync(join(root, 'implemented', 'process', '2026-01-01-a.zh.md'), noteBody('译文'));
+    const translated = await call(`/agent-notes/data?session=x&revision=${p1.revision}`);
+    assert.deepEqual(JSON.parse(translated.body), { revision: p1.revision, unchanged: true }, '旁挂不改变展示快照');
+    assert.equal(noteCacheStats().misses, before.misses, '不读取或索引旁挂');
 
     /* 端点必须真的应用了 rawBody 瘦身 —— 只测 firstLines 单元不够。
        故障注入实测过：把端点里的 firstLines(...) 改回 note.rawBody，
