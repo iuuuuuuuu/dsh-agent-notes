@@ -260,6 +260,10 @@ test('self-update: 单锚点漂移即使摘要匹配也拒绝整批，兼容后�
   return assertRejectsIncompatibleRelease(t, raw => raw.replace('): MaskedSource {', '): MaskedSource\n{'));
 });
 
+test('self-update: 围栏状态机漂移也要拒绝整批，兼容后仍然只写发布原文', t => {
+  return assertRejectsIncompatibleRelease(t, raw => raw.replace('inFence = !inFence;', 'inFence = true;'));
+});
+
 test('self-update: 旧状态机仅在块注释里命中时，不写副本和标记，也不刷新', t => {
   const mask = /^    if \(inFence\) continue;[\s\S]*?^    const closeIdx = .*;$/m;
   return assertRejectsIncompatibleRelease(t, raw => raw.replace(mask,

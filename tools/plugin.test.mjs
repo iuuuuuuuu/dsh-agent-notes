@@ -473,6 +473,32 @@ test('格式门禁：真正的未闭合注释仍然判红（补丁不许把真�
   }
 });
 
+test('格式门禁：围栏按字符和长度配对，示例不触发禁用标题也不补齐缺节', async t => {
+  const dir = maskingRepo([
+    '   ~~~~markdown', '~~~', '## Plan', '````', 'Status: proposed', '~~~~text', '## Proposal',
+    '<!--', '   ~~~~~ \t', // 示例内的注释不延伸到正文；闭合标记允许更长。
+    '````md', '```', '## Plan', '~~~~', '## Proposal', '```` other', '## Plan', '`````',
+    '<!--', '~~~', '-->', // 注释内的标记不能另开围栏。
+    '```含`的行不是反引号围栏'
+  ].join('\n'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const run = () => runGate('format', { cwd: dir });
+  const result = await run();
+  assert.equal(result.exitCode, 0, result.reason ?? result.stderr);
+  assert.match(result.stdout, /ok: 1 note\(s\)/);
+
+  const file = join(dir, '.agents', 'notes', 'implemented', 'bug-fix', '2026-01-01-x.md');
+  const source = validNote();
+  writeFileSync(file, source.replace('## Alternatives considered', '~~~md\n## Alternatives considered\n~~~'));
+  const missing = await run();
+  assert.equal(missing.exitCode, 1);
+  assert.match(missing.stderr, /missing ## Alternatives considered/);
+  writeFileSync(file, source + '\n~~chart\n## Plan\n');
+  const outside = await run();
+  assert.equal(outside.exitCode, 1);
+  assert.match(outside.stderr, /banned in implemented: ## Plan/);
+});
+
 test('vendored 补丁：锚点对不上时必须报 missed（不许静默降级）', async () => {
   const { patchVendoredScript } = await import('../lib/vendored-patch.js');
   /* 拿真实源码打，确认两处都命中。 */
@@ -487,11 +513,18 @@ test('vendored 补丁：锚点对不上时必须报 missed（不许静默降级�
   // 两个锚点缺一不可；只有本插件写出的完整修正才可原样复用。
   const definition = 'function maskSource(raw: string): MaskedSource {';
   const moved = real.replace('): MaskedSource {', '): MaskedSource\n{');
+  const scan = /^    if \(inFence\) continue;[\s\S]*?^    const closeIdx = .*;$/m;
+  const rawScan = real.match(scan)[0];
+  const fixedScan = patched.code.match(scan)[0];
   for (const source of [
     moved,
     `// ${definition}\n${moved}`,
     `/*\n${definition}\n*/\n${moved}`,
     real.replace('const openIdx =', 'const openIdx  ='),
+    real.replace('inFence = !inFence;', 'inFence = true;'),
+    real.replace(scan, `${rawScan}\n${rawScan}`),
+    real.replace(scan, `${rawScan}\n${fixedScan}`),
+    patched.code.replace(scan, `${fixedScan}\n${rawScan}`),
     patched.code.replace('function isEscaped(', 'function other(')
   ]) {
     const partial = patchVendoredScript(GATES.format, source);
