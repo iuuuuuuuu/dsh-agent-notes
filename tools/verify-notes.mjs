@@ -191,8 +191,13 @@ function repoRoot() {
   return PACKAGE_ROOT;
 }
 
-// --root 只确定项目根；笔记根由门禁按同一规则解析，避免把调用目录当成项目根。
-const result = await runAllGates({ cwd: repoRoot() });
+const cwd = repoRoot();
+const override = process.env.AGENT_NOTE_ROOT?.trim();
+// 旧版外部库从进程目录解析相对覆盖。只传绝对覆盖，未指定时仍由门禁库选默认目录。
+const result = await runAllGates({
+  cwd,
+  ...(override ? { notesRoot: resolve(cwd, override) } : {})
+});
 
 for (const entry of result.results) {
   if (entry.passed) {

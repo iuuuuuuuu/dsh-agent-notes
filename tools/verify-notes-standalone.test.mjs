@@ -26,7 +26,7 @@
  */
 import { strict as assert } from 'node:assert';
 import { spawnSync } from 'node:child_process';
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -176,6 +176,52 @@ test('独立仓库：相对 AGENT_NOTE_ROOT 从选定的项目根解析，--root
     assert.equal(result.code, 1, result.out);
     assert.match(result.out, /2026-01-01-custom\.md.*## Decision/);
   }
+});
+
+test('独立仓库：包内门禁与旧版外部门禁都校验选定项目，不借用子目录笔记', async t => {
+  const project = realpathSync(sandbox({ withTools: true, withLib: true, withSkill: true }));
+  const caller = join(project, 'src');
+  const entry = join('tools', 'verify-notes.mjs');
+  const relative = 'docs/decisions';
+  const invalid = VALID_NOTE.replace('## Decision', '');
+
+  // 第二个外壳旁没有 lib。只复现 0.13.0 从进程目录解析覆盖的行为，三条门禁仍然真跑。
+  mkdirSync(join(caller, 'tools'), { recursive: true });
+  cpSync(join(project, entry), join(caller, entry));
+  const external = join(project, 'external.mjs');
+  writeFileSync(external, [
+    "import { resolve } from 'node:path';",
+    "import { runAllGates as check } from './lib/notes.js';",
+    'export function runAllGates(options) {',
+    '  const value = (options.notesRoot ?? process.env.AGENT_NOTE_ROOT)?.trim();',
+    '  return check({ ...options, notesRoot: value ? resolve(value) : undefined });',
+    '}'
+  ].join('\n'));
+
+  for (const projectValid of [false, true]) {
+    await t.test(projectValid ? '项目合规，子目录违规' : '项目违规，子目录合规', () => {
+      for (const [base, valid] of [[project, projectValid], [caller, !projectValid]]) {
+        const folder = join(base, relative, 'implemented', 'process');
+        mkdirSync(folder, { recursive: true });
+        writeFileSync(join(folder, '2026-01-01-custom.md'), valid ? VALID_NOTE : invalid);
+      }
+      const args = projectValid ? ['--root', '..'] : [];
+      for (const [script, library] of [[join('..', entry), ''], [entry, external]]) {
+        const result = run(caller, script, {
+          AGENT_NOTE_ROOT: `  ${relative}  `,
+          DSH_AGENT_NOTES_LIB: library
+        }, args);
+        assert.equal(result.code, projectValid ? 0 : 1, result.out);
+        assert.ok(result.out.includes(join(project, relative)), result.out);
+        if (projectValid) assert.match(result.out, /3 条全部 exit=0/);
+        else assert.match(result.out, /2026-01-01-custom\.md.*## Decision/);
+      }
+    });
+  }
+
+  const blank = run(caller, entry, { DSH_AGENT_NOTES_LIB: external, AGENT_NOTE_ROOT: '  ' });
+  assert.equal(blank.code, 0, blank.out);
+  assert.ok(blank.out.includes(join(project, '.agents', 'notes')), blank.out);
 });
 
 test('独立仓库：只拷脚本时给出可操作指引，不许抛未捕获异常', () => {

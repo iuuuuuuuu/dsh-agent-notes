@@ -16,7 +16,7 @@ Status: implemented
 
 单根服务从工作目录向上找最近的 `.git`（文件或目录），找不到时保留起点。状态、初始化、计数和校验使用这个根，项目副本同步也在所属仓库定位。沿用[门禁的显式覆盖顺序](2026-10-24-notes-root-resolved-thrice-and-signal-dropped.md)。这补充了[看板不猜仓库](2026-10-17-board-409-readable-notice.md)的会话来源约束，看板也把当前仓库根排在同仓其他工作树之前；只有不属于 Git 的容器目录才下探子仓库。
 
-`lib/notes.js` 在项目根确定后才解析笔记目录。非空的 `notesRoot` 优先于 `AGENT_NOTE_ROOT`，相对路径从项目根算，绝对路径保持原指向。指定覆盖时看板只读这一个根；未指定时仍用 `.agents/notes`。独立命令的 `--root` 相对调用目录解析，选定项目后也由 `runAllGates` 解析笔记根。
+`lib/notes.js` 在项目根确定后才解析笔记目录。非空的 `notesRoot` 优先于 `AGENT_NOTE_ROOT`，相对路径从项目根算，绝对路径保持原指向。指定覆盖时看板只读这一个根；未指定时仍用 `.agents/notes`。独立命令的 `--root` 相对调用目录解析。外壳选定项目后，先按项目根把非空的 `AGENT_NOTE_ROOT` 解析为绝对路径传给 `runAllGates`。默认笔记根、计数和校验仍由 `runAllGates` 负责。
 
 ## Alternatives considered
 
