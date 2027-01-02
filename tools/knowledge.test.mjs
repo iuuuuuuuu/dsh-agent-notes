@@ -197,6 +197,49 @@ test('分节：看板、检索、读取和诊断共用真实顶层标题，否�
   assert.deepEqual(run('health').counts, {});
 });
 
+for (const [format, eol] of [['LF', '\n'], ['CRLF', '\r\n']]) {
+  test(`分节：${format} 按页读回和看板保留首行缩进，去掉边界空行`, async t => {
+    const box = setup(t);
+    const link = '[同一目标](2025-01-02-second.md)';
+    const sections = {
+      problem: [`    ${link}`, '', link].join(eol),
+      decision: ['\t示例😀', '  ', '接续正文'].join(eol),
+      alternatives: ['  - 列表', '    - 子项'].join(eol),
+      consequences: '  正文首行缩进两格'
+    };
+    const raw = [
+      '# Agent Note: 缩进', '', 'Status: implemented', '',
+      '## Problem', ' \t', '', sections.problem, '', '   ## Decision', sections.decision, '',
+      '## Alternatives considered', '', sections.alternatives, '\t', '## Consequences', sections.consequences, '', '  '
+    ].join(eol);
+    box.write(first, raw);
+    box.write(second, [
+      '# Agent Note: 原文', '', 'Status: implemented', '', '## Problem', '无缩进首行', '', '## Decision', ' \t', ''
+    ].join(eol));
+    const main = sessionBox(t, box);
+    const rows = buildInlineData(box.root);
+    const note = rows.find(row => row.id === first);
+    assert.equal(note.rawBody, raw);
+    assert.deepEqual(note.outLinks, [second]);
+    for (const [section, expected] of Object.entries(sections)) {
+      const args = { id: first, section };
+      const points = Array.from(expected);
+      const start = await main.call('read', { ...args, limit: 4 });
+      assert.equal(start.nextOffset, 4);
+      assert.equal(start.content, points.slice(0, 4).join(''));
+      const rest = await main.call('read', { ...args, offset: start.nextOffset });
+      assert.equal(rest.nextOffset, null);
+      assert.deepEqual([start.content + rest.content, note[section]], [expected, expected], section);
+      assert.equal(start.total, points.length);
+    }
+    const plain = rows.find(row => row.id === second);
+    const problem = await main.call('read', { id: second, section: '问题' });
+    assert.deepEqual([problem.content, plain.problem], ['无缩进首行', '无缩进首行']);
+    const empty = await main.call('read', { id: second, section: '决定' });
+    assert.deepEqual([empty.content, empty.total, empty.nextOffset, plain.decision], ['', 0, null, '']);
+  });
+}
+
 test('分节：中文决定和提案互不反取；只在提议阶段兼容取提案，否决无决定时取否决理由', t => {
   const { root, run, write } = setup(t);
   write(first, '# Agent Note: 中文\n\n状态：已实现\n\n## 问题\n原因\n\n## 决定\n已选定\n\n## 结果与代价\n代价');
@@ -483,6 +526,102 @@ test('源码关联：普通正文的中文路径和英文句点贯通工具与�
   assert.match(main.messages[0].content[0].text, /加载策略/);
   assert.equal(markdownCacheStats().misses, before.misses);
   assert.ok(markdownCacheStats().hits > before.hits);
+});
+
+async function readSources(box, main, files) {
+  for (const file of files) {
+    const path = join(box.repoRoot, file);
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(path, 'export {};');
+    main.result('read', { file_path: file }, { path });
+  }
+  await flush();
+}
+
+async function checkTextCitations(t, box, ignored, targets) {
+  const main = sessionBox(t, box);
+  const report = box.run('health');
+  await readSources(box, main, ignored);
+  assert.deepEqual({
+    matches: box.run('related', { files: ignored }).total,
+    advice: box.run('assess', { files: ignored }).recommendation,
+    missing: report.items.map(item => item.detail).sort(), notices: main.messages.length
+  }, { matches: 0, advice: 'create', missing: Object.keys(targets).map(path => `未找到引用文件：${path}`).sort(), notices: 0 });
+  for (const [path, id] of Object.entries(targets)) {
+    const files = [path];
+    assert.deepEqual(box.run('related', { files }).items.map(row => [row.id, row.score]), [[id, 100]]);
+    const advice = box.run('assess', { files });
+    assert.equal(advice.recommendation, 'update');
+    assert.equal(advice.targetId, id);
+  }
+  return main;
+}
+
+test('正文引文：预加载选项的值和入口同属命令，独立路径仍可触发提醒', async t => {
+  const box = setup(t);
+  box.note(first, '启动顺序', [
+    '运行 node --import ./support/bridge.cjs tools/脚本.js。',
+    '运行 node -r ./support/start.cjs tools/短项.js。',
+    '运行 node --require ./support/hook.cjs tools/长项.js。',
+    '运行 node --test -r ./support/start.cjs --import ./support/load.mjs tools/组合.js。',
+    '运行 node --import=./support/eq.cjs tools/等号.js。',
+    '运行 node --import tsx tools/包名.js，另见 src/独立.ts。',
+    '运行 `node --require ./support/code.cjs tools/行内.js`。'
+  ].join('\n'));
+  const main = await checkTextCitations(t, box, [
+    'support/bridge.cjs', 'support/start.cjs', 'support/hook.cjs', 'support/load.mjs', 'support/eq.cjs', 'support/code.cjs',
+    'tools/脚本.js', 'tools/短项.js', 'tools/长项.js', 'tools/组合.js', 'tools/等号.js', 'tools/包名.js', 'tools/行内.js'
+  ], { 'src/独立.ts': first });
+  await readSources(box, main, ['src/独立.ts']);
+  assert.equal(main.messages.length, 1);
+  assert.match(main.messages[0].content[0].text, /启动顺序/);
+  assert.equal(box.run('health').total, 0);
+});
+
+for (const [command, path] of [
+  ['node --import tsx --test；', 'src/分号.ts'],
+  ['node --import=tsx --test；', 'src/等号.ts'],
+  ['node --require ./pre/测试.cjs --test。', 'src/句号.ts'],
+  ['node -r ./pre/入口.cjs --test，', 'src/逗号.ts'],
+  ['python --version；', 'src/版本.ts']
+]) {
+  test(`正文引文：${command} 后的独立路径不是脚本入口`, async t => {
+    const box = setup(t);
+    box.note(first, '启动顺序', `执行 ${command} ${path} 负责初始化。\n运行 node --test tools/指定.js。`);
+    const main = await checkTextCitations(t, box, ['pre/测试.cjs', 'pre/入口.cjs', 'tools/指定.js'], { [path]: first });
+    await readSources(box, main, [path]);
+    assert.equal(main.messages.length, 1);
+    assert.match(main.messages[0].content[0].text, /启动顺序/);
+    assert.equal((await main.call('health')).total, 0);
+  });
+}
+
+test('正文引文：用“和”或“；”并列的仓库路径各自计分，不命中虚构路径', async t => {
+  const box = setup(t);
+  box.note(first, '加载次序', '检查 src/入口.ts和lib/core.ts。');
+  box.note(second, '输出规则', '检查 app/列表.ts；lib/出口.ts。');
+  const main = await checkTextCitations(t, box, ['src/入口.ts和lib/core.ts'], {
+    'src/入口.ts': first, 'lib/core.ts': first, 'app/列表.ts': second, 'lib/出口.ts': second
+  });
+  await readSources(box, main, ['lib/core.ts', 'lib/出口.ts']);
+  assert.equal(main.messages.length, 1);
+  assert.match(main.messages[0].content[0].text, /加载次序/);
+  assert.match(main.messages[0].content[0].text, /输出规则/);
+});
+
+test('正文引文：目录名中的“和”、带点的文件名、行内代码与链接的完整目标不拆开', t => {
+  const { note, root, repoRoot } = setup(t);
+  note(first, '边界', [
+    '检查 研发和测试/组件.ts、src/模块.dev和实现/main.ts、src/模块.ts版本/入口.ts。',
+    '检查 研发.ts和测试/组件.ts、src/导入.ts和/实现.ts。',
+    '检查 src/lib.ts/中文/index.ts、src/user.config.js、src/旧.ts和新.js，不含 src/备份.ts.bak。',
+    '使用 `src/入口.ts和lib/core.ts` 和 [目标](../../../../src/扩展.js和lib/文件.js)。'
+  ].join('\n'));
+  assert.deepEqual(inspectMarkdown(buildInlineData(root)[0], { root, repoRoot }).explicit, new Set([
+    '研发和测试/组件.ts', 'src/模块.dev和实现/main.ts', 'src/模块.ts版本/入口.ts', 'src/lib.ts/中文/index.ts',
+    '研发.ts和测试/组件.ts', 'src/导入.ts和/实现.ts',
+    'src/user.config.js', 'src/旧.ts和新.js', 'src/入口.ts和lib/core.ts', 'src/扩展.js和lib/文件.js'
+  ]));
 });
 
 test('真实接线：当前工作树独享五个工具，Git 含未跟踪和暂存，切换后旧引用作废', async t => {
