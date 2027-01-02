@@ -38,6 +38,7 @@ const NEEDED = [
   'README.md',
   'README.en.md',
   'CHANGELOG.md',
+  'THIRD_PARTY_NOTICES.md',
   'LICENSE',
   'src',
   'lib',
@@ -112,6 +113,11 @@ test('publish-layout: 绿基线必须通过（真子进程）', () => {
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('publish-layout: 双语说明指向的第三方归属声明必须随包分发', () => {
+  const { files } = JSON.parse(readFileSync(join(PACKAGE_ROOT, 'package.json'), 'utf8'));
+  assert.ok(isPublished(files, 'THIRD_PARTY_NOTICES.md'), '发布清单缺少第三方归属声明');
 });
 
 test('publish-layout: files 删掉 skills 必须红（产物里技能整个消失）', () => {

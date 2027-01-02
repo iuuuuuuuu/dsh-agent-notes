@@ -41,6 +41,7 @@ const NEEDED = [
   'README.md',
   'README.en.md',
   'CHANGELOG.md',
+  'THIRD_PARTY_NOTICES.md',
   'LICENSE',
   'src',
   'lib',
