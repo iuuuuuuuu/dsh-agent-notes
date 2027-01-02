@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { queryNotes } from '../lib/knowledge.js';
@@ -100,6 +100,70 @@ test('读取：仅按已知 id；不把围栏当章节，码点分页可重组',
   writeFileSync(file, readFileSync(file, 'utf8').replace('## Decision', '## 提案'));
   assert.equal(run('read', { id: cn, section: 'decision' }).content, '中文正文');
   for (const id of ['../secret.md', '/etc/passwd', './' + first]) assert.equal(run('read', { id }).ok, false);
+});
+
+test('单篇读取：工具逐页只访问点名的正文，随后完整扫描仍能解析其他笔记和链接', async t => {
+  const box = setup(t);
+  const body = '首😀末'.repeat(17);
+  box.note(first, '点名', body);
+  box.note(second, '同目录', '[引用](2025-01-01-first.md)');
+  box.note(first.replace('feature', 'testing'), '另一类同名', '测试');
+  box.note(archive, '旧篇', '归档');
+  const main = sessionBox(t, box, { mode: 'always' });
+  const before = noteCacheStats();
+  const sections = markdownCacheStats();
+  let content = '', offset = 0;
+  for (let i = 0; i < 17; i++) {
+    const page = await main.call('read', { id: first, section: '决定', offset, limit: 3 });
+    assert.equal(page.id, first);
+    assert.equal(page.total, 51);
+    content += page.content;
+    offset = page.nextOffset;
+  }
+  assert.equal(offset, null);
+  assert.equal(content, body);
+  assert.equal(noteCacheStats().misses - before.misses, 1);
+  assert.equal(noteCacheStats().hits - before.hits, 16);
+  assert.equal(markdownCacheStats().misses - sections.misses, 1);
+  assert.equal(markdownCacheStats().hits - sections.hits, 16);
+
+  const rows = buildInlineData(box.root);
+  assert.equal(rows.length, 4);
+  assert.deepEqual(rows.find(row => row.id === second).outLinks, [first]);
+  assert.equal(noteCacheStats().misses - before.misses, 4);
+});
+
+test('单篇读取：每次核实精确标识、分类和大小，改名与等长替换不能返回旧内容', t => {
+  const { note, run, root, write } = setup(t);
+  const read = (id, extra = {}) => run('read', { id, section: 'decision', ...extra });
+  note(first, '标题', '旧值');
+  const sidecar = first.replace('.md', '.zh.md');
+  const docs = 'implemented/feature/README.md';
+  const unknown = first.replace('feature', 'unknown');
+  const other = first.replace('implemented', 'other');
+  for (const id of [sidecar, docs, unknown, other]) note(id, '不可单读', '正文');
+  write(second, 'x'.repeat(256 * 1024 + 1));
+  const before = noteCacheStats();
+  for (const id of [undefined, first.replace('first', 'First'), first + '/', sidecar, docs, unknown, other, second]) {
+    assert.equal(read(id).ok, false, id);
+  }
+  assert.deepEqual(noteCacheStats(), before);
+  assert.equal(read(first, { cls: 'bug-fix' }).ok, false);
+  assert.equal(read(first, { lifecycle: 'archived' }).ok, false);
+  assert.match(read(first, { root: join(root, first) }).error, /笔记根/);
+
+  const moved = first.replace('first', '新的 名称');
+  const path = join(root, first);
+  const time = 1700000000;
+  utimesSync(path, time, time);
+  assert.equal(read(first).content, '旧值');
+  note(first + '.tmp', '标题', '新值');
+  utimesSync(path + '.tmp', time, time);
+  renameSync(path + '.tmp', path);
+  assert.equal(read(first).content, '新值');
+  renameSync(path, join(root, moved));
+  assert.equal(read(first).ok, false);
+  assert.equal(read(moved).content, '新值');
 });
 
 test('分节：看板、检索、读取和诊断共用真实顶层标题，否决优先展示决定而非先出现的提案', t => {
@@ -309,8 +373,10 @@ test('符号链接：仓库内笔记根上级、生命周期和分类目录均�
   assert.equal(run('read', { id: 'implemented/testing/2025-01-04-secret.md' }).ok, false);
   symlinkSync(dir, join(repoRoot, 'redirect'), 'junction');
   assert.equal(run('search', { root: join(repoRoot, 'redirect', 'notes') }).ok, false);
+  assert.match(run('read', { root: join(repoRoot, 'redirect', 'notes'), id: first }).error, /笔记根/);
   symlinkSync(dir, join(root, 'proposed'), 'junction');
   assert.equal(run('search').ok, false);
+  assert.match(run('read', { id: first }).error, /生命周期目录/);
 });
 
 test('评估：归属、补测、机械改动与理由变化导向不同建议；不引用被否或归档篇', t => {
