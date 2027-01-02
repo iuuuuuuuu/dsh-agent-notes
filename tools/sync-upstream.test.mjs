@@ -13,7 +13,7 @@ import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { test } from 'node:test';
 
-import { isEnvironmentUnavailable, retryTransport, classifyFailure, httpStatusError } from './sync-upstream.mjs';
+import { checkLocalAgainstManifest, isEnvironmentUnavailable, retryTransport, classifyFailure, httpStatusError } from './sync-upstream.mjs';
 import { createServer } from 'node:http';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
@@ -96,10 +96,21 @@ globalThis.fetch = async (input) => {
     });
   }
 
-  if (MODE === 'socket') {
+  const firstFile = url.includes('raw.githubusercontent.com') && url.endsWith('/SKILL.md');
+  if (MODE === 'changed-source') {
+    if (firstFile && call === 2) throw new DOMException('超时', 'TimeoutError');
+    return new Response(firstFile ? '恢复后的另一份正文' : '已核对的正文');
+  }
+  if (MODE === 'timeout' || (MODE === 'slow' && firstFile)) {
+    throw new DOMException('超时', 'TimeoutError');
+  }
+  if (MODE === 'cancel') throw new DOMException('已取消', 'AbortError');
+  if (MODE === 'limited') return new Response('slow down', { status: 429 });
+  if (MODE === 'socket' || (MODE === 'recover' && firstFile)) {
     const cause = Object.assign(new Error('other side closed'), { code: 'UND_ERR_SOCKET' });
     throw new TypeError('terminated', { cause });
   }
+  if (MODE === 'recover' || MODE === 'slow') return new Response('实际内容不同', { status: 200 });
   if (MODE === 'all404') return new Response('not found', { status: 404 });
   return new Response('service unavailable', { status: 503 });
 };
@@ -123,11 +134,11 @@ function manifestEntryCount() {
 /**
  * 起一次「网络边界被拦住」的真实 CLI 运行。
  *
- * @param {'503' | 'all404' | 'socket'} mode 拦截模式。
+ * @param {'503' | 'all404' | 'socket' | 'recover' | 'timeout' | 'slow' | 'cancel' | 'limited' | 'changed-source'} mode 拦截模式。
  * @param {string[]} [args] CLI 参数。
  * @param {{ sandbox?: boolean }} [options] `sandbox=true` 时在**仓库的隔离副本**里跑
  *   （脚本 + 两份数据文件都是副本）—— 凡是要走写盘路径的用例都必须用它。
- * @returns {{ code: number, out: string, fileCalls: number, manifestCalls: number, sandboxRoot?: string, manifestPath: string }} 结果与请求计数。
+ * @returns {{ code: number, out: string, fileCalls: number, fileUrls: string[], manifestCalls: number, sandboxRoot?: string, manifestPath: string }} 结果与请求计数。
  */
 function runSyncIntercepted(mode, args = ['--check'], options = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'sync-intercept-'));
@@ -166,10 +177,11 @@ function runSyncIntercepted(mode, args = ['--check'], options = {}) {
     });
     const out = `${result.stdout ?? ''}${result.stderr ?? ''}`;
     const lines = out.split('\n').filter((line) => line.includes('INTERCEPT-CALL'));
+    const fileUrls = lines.filter(line => !line.includes('data.jsdelivr.com')).map(line => line.split(' ').at(-1));
     return {
       code: result.status ?? -1,
       out,
-      fileCalls: lines.filter((line) => line.includes('fastly.jsdelivr.net')).length,
+      fileCalls: fileUrls.length, fileUrls,
       manifestCalls: lines.filter((line) => line.includes('data.jsdelivr.com')).length,
       sandboxRoot: options.sandbox === true ? root : undefined,
       manifestPath: manifestFile
@@ -495,10 +507,73 @@ test('口径表：认类别不认措辞 —— HTTP 状态、传输层、认不�
   assert.equal(env(new Error('404 Not Found')), false, '认不出来的默认按真差异处理');
 });
 
+test('固定提交：单次枚举、重试仍指向同一正文，不得用本地副本掩盖差异', () => {
+  const { ref } = JSON.parse(readFileSync(join(PACKAGE_ROOT, 'upstream.json'), 'utf8'));
+  const result = runSyncIntercepted('recover');
+  assert.equal(result.manifestCalls, 1, '四个子目录必须从同一份清单读取');
+  assert.equal(result.code, 1, result.out);
+  assert.match(result.out, /变更 [1-9]/);
+  assert.equal(result.fileCalls, manifestEntryCount() + 1);
+  const repo = 'czm15053/write-notes-like-deepseek';
+  const path = 'skills/write-notes-like-deepseek/SKILL.md';
+  assert.deepEqual(result.fileUrls.slice(0, 2), [
+    `https://raw.githubusercontent.com/${repo}/${ref}/${path}`,
+    `https://gcore.jsdelivr.net/gh/${repo}@${ref}/${path}`
+  ]);
+  assert.ok(result.fileUrls.slice(2).every(url => url.startsWith(`https://raw.githubusercontent.com/${repo}/${ref}/`)));
+});
+
+test('固定提交：首端超时只换源一次，备用端有差异仍须判红', () => {
+  const recovered = runSyncIntercepted('slow');
+  assert.equal(recovered.code, 1, recovered.out);
+  assert.match(recovered.out, /变更 [1-9]/);
+  assert.equal(recovered.fileCalls, manifestEntryCount() + 1);
+  const hosts = ['raw.githubusercontent.com', 'gcore.jsdelivr.net'];
+  assert.deepEqual(recovered.fileUrls.slice(0, 2).map(url => new URL(url).hostname), hosts);
+  assert.ok(recovered.fileUrls.slice(2).every(url => new URL(url).hostname === hosts[1]));
+  const failed = runSyncIntercepted('timeout');
+  assert.equal(failed.code, 2, failed.out);
+  assert.match(failed.out, /无法校验上游/);
+  assert.deepEqual(failed.fileUrls.map(url => new URL(url).hostname), hosts);
+});
+
+test('固定提交：取消和限流不得换源，分支超时不得重试', () => {
+  for (const mode of ['cancel', 'limited', 'timeout']) {
+    const args = mode === 'timeout' ? ['--check', '--ref', 'main'] : ['--check'];
+    const result = runSyncIntercepted(mode, args);
+    assert.equal(result.code, 2, result.out);
+    assert.equal(result.fileCalls, 1);
+    assert.equal(new URL(result.fileUrls[0]).hostname, mode === 'timeout' ? 'fastly.jsdelivr.net' : 'raw.githubusercontent.com');
+  }
+});
+
+test('固定提交：只写入比对过的字节，不能在首端恢复后重取另一份正文', () => {
+  const result = runSyncIntercepted('changed-source', ['--yes'], { sandbox: true });
+  try {
+    assert.equal(result.code, 0, result.out);
+    assert.deepEqual(checkLocalAgainstManifest({ packageRoot: result.sandboxRoot }), { mismatched: [], missing: [] });
+    assert.equal(readFileSync(join(result.sandboxRoot, 'skills', 'agent-notes', 'SKILL.md'), 'utf8'), '已核对的正文');
+    assert.equal(result.fileCalls, manifestEntryCount() + 1);
+  } finally {
+    rmSync(result.sandboxRoot, { recursive: true, force: true });
+  }
+});
+
+test('可移动分支不会在重试中切换正文来源', () => {
+  const result = runSyncIntercepted('socket', ['--check', '--ref', 'main']);
+  assert.equal(result.code, 2);
+  assert.equal(result.fileCalls, 3);
+  assert.ok(result.fileUrls.every(url => url.startsWith('https://fastly.jsdelivr.net/gh/') && url.includes('@main/')));
+});
+
 test('5xx 是环境问题**且会被重试**：真跑 CLI + 拦网络边界，靠请求计数判定', () => {
   /* 消息断言证明不了重试 —— 不重试时消息一模一样。所以必须数请求次数。
-     期望：清单 4 次（collectPaths 每个目录一次）+ 文件端点 3 次（retryTransport 的 3 次尝试）。 */
+     期望：清单一次 + 文件端点 3 次（retryTransport 的 3 次尝试）。 */
   const r = runSyncIntercepted('503');
+  assert.equal(r.manifestCalls, 1);
+  assert.deepEqual(r.fileUrls.map(url => new URL(url).hostname), [
+    'raw.githubusercontent.com', 'gcore.jsdelivr.net', 'raw.githubusercontent.com'
+  ]);
   assert.equal(r.code, 2, `5xx 必须退 2（无法进行），实际 ${r.code}：\n${r.out}`);
   assert.match(r.out, /无法校验上游/, `必须说「无法校验」而不是「合并失败」：\n${r.out}`);
   assert.match(r.out, /503/, '要指出真实状态码');
@@ -522,6 +597,7 @@ test('全 404 不得报「一致」：必须判「没能完成校验」且零写
   assert.equal(after, before, '--check 不得改动 manifest');
   assert.equal(r.fileCalls, manifestEntryCount(),
     `清单里的每个文件都要真请求过（说明是真枚举出来的），实际 ${r.fileCalls}`);
+  assert.ok(r.fileUrls.every(url => new URL(url).hostname === 'raw.githubusercontent.com'), '文件 404 不换源重试');
 });
 
 test('全 404 的**写盘路径**也不许写：零写入比写坏好', () => {

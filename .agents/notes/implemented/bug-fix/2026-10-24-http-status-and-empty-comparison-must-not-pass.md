@@ -2,6 +2,8 @@
 
 Status: implemented
 
+> 历史请求数包含四次清单读取。[固定提交读取](2027-01-02-pinned-upstream-reads.md)改为一次成功枚举复用同一棵树，文件端点的失败含义和完整性要求不变。
+
 > 接续 [2026-10-24-transport-flake-made-upstream-check-falsely-red.md](2026-10-24-transport-flake-made-upstream-check-falsely-red.md)
 > ——那一篇修的是**传输层**族（`UND_ERR_` / `terminated`）漏判，
 > 本篇修的是同一张表里剩下的两类：**HTTP 状态码**与**一个文件都没读到**。
