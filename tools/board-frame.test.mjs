@@ -52,6 +52,15 @@ test('board frame: 真实浏览器区分空文档与已渲染看板，恢复后�
     + `[编码链接](./${encodeURIComponent(encodedTarget)}?view=full#problem) ${parenLinks}`);
   write(links[1], '备用入口', id, '[含查询](2026-12-28-copy.md?plain=1#problem)');
   write(links[1], '备用目标', 'implemented/feature/2026-12-28-copy.md');
+  // 正文和示例故意指向同一目标：不能靠 outLinks 里没有目标，掩盖示例被改写。
+  const listId = 'implemented/feature/2026-12-28-list.md';
+  const listBody = [
+    `- 第一层\n  - 第二层：\n    [嵌套续行](${parenPath})`,
+    `10. 参考：\n    [编号续行](./${encodeURIComponent(parenTarget)}?view=full#problem)`,
+    `> ~~~md\n> [引文示例](${parenPath})\n> ~~~`,
+    `- ~~~md\n  [列表示例](${parenPath})\n  ~~~`
+  ].join('\n\n');
+  write(links[0], '列表入口', listId, listBody);
   write(search, '缓存策略');
   write(search, '存储方案', 'implemented/feature/2026-12-30-storage.md',
     '选择存储方式。\n\n## Alternatives considered\n\n- 本地文件：不便共享\n- 远程数据库：依赖网络');
@@ -342,6 +351,26 @@ test('board frame: 真实浏览器区分空文档与已渲染看板，恢复后�
       }
       assert.deepEqual(directEnter, [360, 400, 600].map(width =>
         [width, '未选中时回车打开清单，保留筛选', 'archived', '匹配 0 条']));
+    });
+    await t.test('同篇同目标的列表续行可跳转，列表和引文中的围栏示例不跳转', async () => {
+      const { page, ui, errors } = await hostedFrame('links');
+      try {
+        const entry = await page.evaluate(id => frame.contentWindow.__INLINE_DATA__.find(n => n.id === id), listId);
+        assert.deepEqual(entry.outLinks, ['implemented/feature/' + parenTarget]);
+        assert.equal(entry.problem, listBody);
+        await ui.locator('[data-view=directory]').click();
+        const destinations = [];
+        for (const label of ['嵌套续行', '编号续行', '引文示例', '列表示例']) {
+          await ui.locator('.matrix-row-cell').filter({ hasText: '列表入口' }).click();
+          await ui.locator('#dr-body-problem .md-deep-link').filter({ hasText: label }).click();
+          destinations.push([label, await ui.locator('#dr-headline').innerText()]);
+          await ui.locator('#btn-console-close').click();
+        }
+        assert.deepEqual(destinations, [
+          ['嵌套续行', '括号目标'], ['编号续行', '括号目标'], ['引文示例', '列表入口'], ['列表示例', '列表入口']
+        ]);
+        assert.deepEqual(errors, []);
+      } finally { await page.close(); }
     });
     await t.test('正文按本次快照跳转：路径只解码一次，换源后使用新关系', async () => {
       const { page, ui, errors } = await hostedFrame('links');
