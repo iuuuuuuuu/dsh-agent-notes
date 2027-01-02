@@ -2,6 +2,8 @@
 
 Status: implemented
 
+> 现行边界：下文保留最初的蒙版修正与告警策略。锚点失配时仅告警后继续执行的做法由[项目同步与门禁执行](2026-12-31-project-skill-sync.md)和[内置技能更新](../feature/2026-12-31-skill-update-recovery.md)收紧：不能确认补丁完整时，不执行、不分发、不安装，并提示升级插件。
+
 > 来自真实项目（`sourin-flutter-spike`，2026-10-22）的实测缺陷。那边自己改了
 > 一份脚本来绕过；本插件此前只补了一句**解释**（`explainMaskedCommentSections`），
 > 结论仍然是红。本篇把它真正修掉。

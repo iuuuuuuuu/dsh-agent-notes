@@ -484,6 +484,28 @@ test('vendored 补丁：锚点对不上时必须报 missed（不许静默降级�
   assert.equal(patched.missed.length, 0, `真实源码应两处都命中：${patched.missed.join('；')}`);
   assert.equal(patched.applied.length, 2);
 
+  // 两个锚点缺一不可；只有本插件写出的完整修正才可原样复用。
+  const definition = 'function maskSource(raw: string): MaskedSource {';
+  const moved = real.replace('): MaskedSource {', '): MaskedSource\n{');
+  for (const source of [
+    moved,
+    `// ${definition}\n${moved}`,
+    `/*\n${definition}\n*/\n${moved}`,
+    real.replace('const openIdx =', 'const openIdx  ='),
+    patched.code.replace('function isEscaped(', 'function other(')
+  ]) {
+    const partial = patchVendoredScript(GATES.format, source);
+    assert.ok(partial.missed.length > 0);
+    assert.deepEqual(partial.applied, []);
+    assert.ok(partial.code === source, '不能留下半套补丁');
+  }
+  for (const complete of [patched.code, patched.code.replaceAll('\n', '\r\n')]) {
+    const replay = patchVendoredScript(GATES.format, complete);
+    assert.deepEqual(replay.missed, []);
+    assert.deepEqual(replay.applied, []);
+    assert.ok(replay.code === complete, '不能重复注入辅助函数');
+  }
+
   /* 上游改了这段代码的模拟：两处锚点都不在。 */
   const drift = patchVendoredScript('verify-agent-note-format.ts', 'function maskSource() {}\n');
   assert.equal(drift.applied.length, 0);

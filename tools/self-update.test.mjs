@@ -107,11 +107,15 @@ test('self-update: 禁用调度零请求；手动检查仍能使用，目标不�
   assert.equal(box.updates, 0);
 });
 
-test('self-update: 实际挂载默认离线，显式检查与状态共用结果且不写副本', async t => {
-  const box = sandbox(t);
+function mountOfflineCommand(box) {
   const { registered } = mountHarness({ stateFile: join(box.dir, 'state.json'),
     config: { autoUpdate: false, skillDir: box.target } });
-  const command = rawInput => registered.commands[0].handler({ rawInput, agent: { id: 'preview' } });
+  return rawInput => registered.commands[0].handler({ rawInput, agent: { id: 'preview' } });
+}
+
+test('self-update: 实际挂载默认离线，显式检查与状态共用结果且不写副本', async t => {
+  const box = sandbox(t);
+  const command = mountOfflineCommand(box);
   assert.match((await command('status')).text, /自动更新：关/);
   assert.deepEqual(box.calls, []);
   box.write(REL, '旧版');
@@ -209,6 +213,57 @@ test('self-update: 部分文件拉不到或字节与快照不符时整批放弃'
   assert.equal((await box.run({ checkOnly: true })).reason, 'digest-mismatch');
   assert.deepEqual(snapshot(box.dir), before);
   assert.equal(box.updates, 0);
+});
+
+async function assertRejectsIncompatibleRelease(t, drift) {
+  const box = sandbox(t);
+  const format = 'scripts/verify-agent-note-format.ts';
+  const raw = box.remote.get(format);
+  const shifted = drift(raw);
+  assert.notEqual(shifted, raw);
+  const publish = text => {
+    box.remote.set(format, text);
+    box.manifest.files[format] = `sha256:${createHash('sha256').update(text).digest('hex')}`;
+  };
+  box.write(MARKER, '0.0.1');
+  box.write(REL, '要保留的旧文件');
+  const before = snapshot(box.dir);
+  publish(shifted);
+  const preview = await box.run({ checkOnly: true });
+  const result = await box.run();
+  assert.equal(result.status, 'failed');
+  assert.match(result.reason, /补丁未命中.*升级插件/);
+  assert.deepEqual(preview, result);
+  assert.deepEqual(box.results, [preview, result]);
+  assert.deepEqual(snapshot(box.dir), before);
+  assert.deepEqual(readdirSync(box.dir), ['agent-notes']);
+  assert.equal(box.updates, 0);
+
+  // 旧更新器已装入不兼容的脚本时，摘要全相同也不能报 current；新发布仍可修复。
+  box.write(format, shifted);
+  box.write(REL, box.remote.get(REL));
+  const command = mountOfflineCommand(box);
+  const check = await command('check-update');
+  assert.equal(check.kind, 'error');
+  assert.match(check.text, /补丁未命中.*升级插件/);
+  assert.match((await command('status')).text, /补丁未命中.*升级插件/);
+
+  const compatible = `${raw}\n// release\n`;
+  publish(compatible);
+  assert.deepEqual(await box.run(), { status: 'updated', files: 1, version: VERSION });
+  assert.equal(readFileSync(join(box.target, format), 'utf8'), compatible);
+  assert.equal(readFileSync(join(box.target, MARKER), 'utf8').trim(), VERSION);
+  assert.equal(box.updates, 1);
+}
+
+test('self-update: 单锚点漂移即使摘要匹配也拒绝整批，兼容后只更新发布原文', t => {
+  return assertRejectsIncompatibleRelease(t, raw => raw.replace('): MaskedSource {', '): MaskedSource\n{'));
+});
+
+test('self-update: 旧状态机仅在块注释里命中时，不写副本和标记，也不刷新', t => {
+  const mask = /^    if \(inFence\) continue;[\s\S]*?^    const closeIdx = .*;$/m;
+  return assertRejectsIncompatibleRelease(t, raw => raw.replace(mask,
+    block => `/*\n${block}\n*/\n${block.replace('const openIdx =', 'const openIdx  =')}`));
 });
 
 test('self-update: 标记提交发生真实 rename 错误时还原旧文件、移除新增文件并允许重试', async t => {
@@ -327,18 +382,20 @@ test('sync-upstream: --auto 在 ref 未变但文件被改时也要纠正', async
     writeFileSync(manifestFile, `${JSON.stringify(manifest, null, 2)}\n`, 'utf8');
 
     // 只在隔离子进程挂接两个网络边界。复用真实脚本、清单、源文件、退出码和写入路径。
+    // 官方原文路径里仓库和技能同名，按固定提交下的技能目录提取相对路径。
     const preload = [
       "import child from 'node:child_process';",
       "import { syncBuiltinESMExports } from 'node:module';",
       "import { readFileSync } from 'node:fs';",
       "const manifest = JSON.parse(readFileSync('tools/upstream-manifest.json'));",
+      "const prefix = manifest.ref + '/skills/write-notes-like-deepseek/';",
       "child.spawnSync = (cmd, args) => ({ status: cmd === 'git' && args[0] === 'ls-remote' ? 0 : 1, stdout: manifest.ref });",
       'syncBuiltinESMExports();',
       "const files = ['scripts', 'templates', 'assets', 'references'].map(name => ({ name,",
       "  files: Object.keys(manifest.files).filter(p => p.startsWith(name + '/')).map(p => ({ name: p.split('/')[1], type: 'file' })) }));",
       "globalThis.fetch = async url => url.includes('data.jsdelivr.com')",
       "  ? Response.json({ files: [{ name: 'skills', files: [{ name: 'write-notes-like-deepseek', files }] }] })",
-      "  : new Response(readFileSync('skills/agent-notes/' + url.split('/write-notes-like-deepseek/')[1]));"
+      "  : new Response(readFileSync('skills/agent-notes/' + url.split(prefix)[1]));"
     ].join('\n');
     const result = spawnSync(process.execPath, [
       '--import', `data:text/javascript,${encodeURIComponent(preload)}`, 'tools/sync-upstream.mjs', '--auto'

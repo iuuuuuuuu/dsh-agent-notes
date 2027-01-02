@@ -19,6 +19,7 @@ import {
   syncProjectSkillCopy,
   projectUsesNotes
 } from '../lib/project-skill.js';
+import { GATES, runGate } from '../lib/notes.js';
 import { POLICY_MARKERS, buildPolicyText } from '../lib/policy.js';
 import { patchVendoredScript } from '../lib/vendored-patch.js';
 
@@ -166,6 +167,47 @@ test('project-skill: 原始格式脚本需要补丁，不把本地正文、模�
     assert.match(buildDriftHint(after), /保留/);
     assert.deepEqual(syncProjectSkillCopy(dir).written, [], '仅有本地分叉时不写');
   } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('格式门禁：单锚点漂移时不启动脚本，项目同步的完整补丁可正常执行', async () => {
+  const { dir, target } = makeProject();
+  const previous = process.env.AGENT_NOTE_SCRIPTS_DIR;
+  try {
+    writeExistingNote(dir);
+    const scripts = join(target, 'scripts');
+    const script = join(scripts, GATES.format);
+    const raw = readFileSync(join(BUNDLED_SKILL_DIR, 'scripts', GATES.format), 'utf8');
+    const shifted = raw.replace('): MaskedSource {', '): MaskedSource\n{');
+    assert.notEqual(shifted, raw);
+    process.env.AGENT_NOTE_SCRIPTS_DIR = scripts;
+    const run = () => runGate('format', { cwd: dir, notesRoot: join(dir, '.agents', 'notes') });
+
+    // 活动代码已漂移，块注释里留下的原实现和完整修正都不能当成可执行证据。
+    const mask = /^    if \(inFence\) continue;[\s\S]*?^    const closeIdx = .*;$/m;
+    const active = raw.match(mask)[0].replace('const openIdx =', 'const openIdx  =');
+    const commented = text => text.replace(mask, `/*\n$&\n*/\n${active}`);
+    for (const source of [shifted, commented(readFileSync(script, 'utf8')), commented(raw)]) {
+      writeFileSync(script, `console.log("started");\n${source}`);
+      const failed = await run();
+      assert.equal(failed.script, script);
+      assert.equal(failed.stdout, '', '不能执行半套补丁或回退到原脚本');
+      assert.equal(failed.passed, false);
+      assert.equal(failed.exitCode, null);
+      assert.match(failed.reason, /补丁未命中.*升级插件/);
+    }
+
+    writeFileSync(script, raw);
+    assert.deepEqual(syncProjectSkillCopy(dir).written, [`scripts/${GATES.format}`]);
+    const ok = await run();
+    assert.equal(ok.script, script);
+    assert.equal(ok.passed, true, ok.reason ?? ok.stderr);
+    assert.equal(ok.exitCode, 0);
+    assert.match(ok.stdout, /ok: 1 note\(s\)/);
+  } finally {
+    if (previous === undefined) delete process.env.AGENT_NOTE_SCRIPTS_DIR;
+    else process.env.AGENT_NOTE_SCRIPTS_DIR = previous;
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test('project-skill: 旧名只剩部分门禁时也原地补齐，不另建目录', () => {
