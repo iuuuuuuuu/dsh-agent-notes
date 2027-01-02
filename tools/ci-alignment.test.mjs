@@ -116,16 +116,53 @@ test('ci-align: 注释里提到某个门禁不算数（必须仍报缺失）', (
   assert.match(result.out, /text:integrity/);
 });
 
-test('ci-align: range 型门禁的豁免必须带理由，且能被核对', () => {
+test('ci-align: 两个范围替代项和行为测试都要出现在主验证覆盖结果里', () => {
   /* `notes:coverage:last` 查 HEAD~1..HEAD，CI 用 event.before 更准 ——
-     所以它「不在 CI 里出现」是**有意的**。但这个豁免必须显式登记，
-     否则将来有人删掉 CI 那步时，本门禁不会知道少了东西。 */
+     用两条范围命令替代本地步骤，而不是永久免检。 */
   const result = verifyCiAlignment();
 
   assert.deepEqual(result.missing, [], '当前不得有缺失');
-  /* 豁免的键必须都有理由（非空字符串），否则是「随便豁免」。 */
-  const alternatives = verifyCiAlignment();
-  assert.ok(alternatives.steps.length >= 2, '本地链至少要有 range 型门禁才谈得上豁免');
+  assert.ok(result.steps.length >= 2, '本地链至少要有 range 型门禁才谈得上替代');
+  for (const step of ['npm test', 'notes:coverage:last', 'notes:supersession:last']) {
+    assert.ok(result.steps.includes(step) && result.ciHas.includes(step), `主验证应实际覆盖 ${step}`);
+  }
+});
+
+test('ci-align: 主验证的行为测试和两道范围检查不能删除或移到其他 job', () => {
+  const required = [
+    ['npm test', /^      - name: 行为测试\n        run: npm test\n/m],
+    ['notes:coverage:last', /^      - name: 笔记覆盖门禁\n[\s\S]*?^          fi\n/m],
+    ['notes:supersession:last', /^      - name: supersession 检查\n[\s\S]*?^          fi\n/m]
+  ];
+  for (const [name, pattern] of required) {
+    const [step] = REAL_WORKFLOW.match(pattern);
+    const removed = REAL_WORKFLOW.replace(step, '');
+    assert.notEqual(removed, REAL_WORKFLOW, `未删掉 ${name}`);
+    for (const mutated of [removed, removed + '\n' + step]) {
+      const result = check({ ...BOTH, 'verify.yml': mutated });
+      assert.equal(result.code, 1, `verify 缺少 ${name} 必须判红：\n${result.out}`);
+      assert.ok(result.out.includes(`verify.yml：${name}`), result.out);
+    }
+  }
+});
+
+test('ci-align: 两种范围都要实际执行，注释、打印命令或可跳过的测试不算', () => {
+  for (const [before, after, name] of [
+    ['run: npm test', 'run: npm test --if-present', 'npm test'],
+    ['run: npm test', 'run: echo npm test', 'npm test'],
+    ['node tools/notes-coverage.mjs --range "$NOTES_COVERAGE_BASE..HEAD"', 'npm run notes:coverage:last', 'notes:coverage:last'],
+    ['node tools/notes-supersession.mjs --range HEAD~1..HEAD', 'echo 已跳过 # $&', 'notes:supersession:last']
+  ]) {
+    const mutated = REAL_WORKFLOW.replace(before, after);
+    assert.notEqual(mutated, REAL_WORKFLOW, `构造没生效：${before}`);
+    const result = check({ ...BOTH, 'verify.yml': mutated });
+    assert.equal(result.code, 1, `应拒绝 ${after}：\n${result.out}`);
+    assert.ok(result.out.includes(`verify.yml：${name}`), result.out);
+  }
+  const valid = REAL_WORKFLOW.replace('run: npm test', 'run: |\n          npm test --reporter=dot # 详细报告');
+  assert.notEqual(valid, REAL_WORKFLOW);
+  const result = check({ ...BOTH, 'verify.yml': valid });
+  assert.equal(result.code, 0, result.out);
 });
 
 test('ci-align: 判据只认 run 行，不认注释与说明文字', () => {

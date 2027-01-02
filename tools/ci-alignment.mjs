@@ -29,9 +29,8 @@
  * ### 1. 步骤覆盖（本地 ⊆ CI）
  *
  * 凡是判据只依赖「当前文件内容」的门禁，都必须出现在 CI 里。
- * 凡是判据依赖「本次变更范围」的（`notes:coverage` / `notes-supersession`）
- * 由 CI 用 `github.event.before..HEAD` 单独跑，**刻意不在本地链里用 `:last`**，
- * 所以它们算「已对齐」——通过下方的豁免表识别。
+ * 本地两道 `:last` 仅查最后一次提交；CI 按事件检查整个区间，缺少基点时
+ * 才退回最后一次提交。两条分支和 `npm test` 都必须在主验证中实际出现。
  *
  * 这比「CI 直接跑 npm run check」更严：后者一旦有人改了本地链却忘了同步 CI，
  * CI 仍然全绿；而本门禁会立刻红。
@@ -273,15 +272,16 @@ function cancelInProgressValues(yml) {
 }
 
 
-/**
- * 豁免：这些步骤在 CI 里有**独立**的实现（判据不同），不算缺失。
- *
- * 键是本地链里的步骤名，值说明 CI 用什么替代。
- */
+/* 替代不是豁免：同一个 run 里必须既有回退命令，也有检查整个 push / PR 的命令。 */
 const CI_ALTERNATIVES = {
-  'notes:coverage:last': 'CI 用 `--range "$github.event.before..HEAD"`（覆盖整个 push 的所有提交，更准）',
-  'notes:supersession:last': '同上，用 event.before 范围',
-  'npm test': 'CI 有独立的「行为测试」步骤，且前后各断言一次 vendored 未被改动'
+  'notes:coverage:last': [
+    'node tools/notes-coverage.mjs --range HEAD~1..HEAD',
+    'node tools/notes-coverage.mjs --range "$NOTES_COVERAGE_BASE..HEAD"'
+  ],
+  'notes:supersession:last': [
+    'node tools/notes-supersession.mjs --range HEAD~1..HEAD',
+    'node tools/notes-supersession.mjs --range "$NOTES_SUPERSESSION_BASE..HEAD"'
+  ]
 };
 
 /* 对同步 PR 验当前内容；原 :last 两道改验暂存区，不去验未变的 HEAD。 */
@@ -351,7 +351,7 @@ function syncCandidate(yml) {
  * 每个 workflow 的覆盖口径。
  *
  * `mode: 'all'`    —— 必须跑齐本地链的每一步（verify.yml 是发布前的主验证）。
- * `mode: 'subset'` —— 只认该工作流显式登记的门禁，不继承 verify 的豁免。
+ * `mode: 'subset'` —— 只认该工作流显式登记的门禁，不继承 verify 的替代命令。
  * 同步候选必须跑原四道硬门禁及内容、版本、归属和暂存笔记校验。
  *
  * @type {{file: string, mode: 'all'|'subset', required: string[], exempt: string[]}[]}
@@ -533,7 +533,10 @@ function concurrencyBlock(yml) {
   if (flow !== undefined) return flow.replace(/^\s*concurrency:\s*/u, '').trim();
   const index = lines.findIndex((line) => /^\s*concurrency:\s*$/.test(line));
   if (index === -1) return null;
+  return indentedLines(lines, index).join('\n');
+}
 
+function indentedLines(lines, index) {
   const baseIndent = lines[index].length - lines[index].trimStart().length;
   const body = [];
   for (let i = index + 1; i < lines.length; i += 1) {
@@ -543,7 +546,18 @@ function concurrencyBlock(yml) {
     if (indent <= baseIndent) break;
     body.push(line);
   }
-  return body.join('\n');
+  return body;
+}
+
+/* 只取本仓库的 jobs.verify.steps；其他 job 也跑同名命令不能补齐主验证。 */
+function verifySteps(yml) {
+  let lines = stripComments(yml).split('\n').map((line) => stripInlineComment(line).trimEnd());
+  for (const key of ['jobs:', '  verify:', '    steps:']) {
+    const index = lines.indexOf(key);
+    if (index === -1) return '';
+    lines = indentedLines(lines, index);
+  }
+  return lines.join('\n');
 }
 
 /**
@@ -623,11 +637,12 @@ function stripComments(yml) {
  * 块标量的续行是**缩进更深**的行，据此收拢。
  *
  * @param {string} yml 原文。
- * @returns {{ scripts: string[], tests: number }} `scripts` 是 `npm run X` 的 X；
- *   `tests` 是裸 `npm test` 的出现次数。
+ * @returns {{ scripts: string[], tests: number, ranges: string[] }} `scripts` 是 `npm run X` 的 X；
+ *   `tests` 是裸 `npm test` 的出现次数，`ranges` 是区间命令完整的本地步骤名。
  */
 export function extractGateCommands(yml) {
   const scripts = new Set();
+  const ranges = new Set();
   let tests = 0;
   const lines = stripComments(yml).split('\n');
 
@@ -651,7 +666,11 @@ export function extractGateCommands(yml) {
         body.push(next);
       }
     }
-    const text = body.join('\n');
+    const commands = body.map((s) => stripInlineComment(s).trim());
+    for (const [step, required] of Object.entries(CI_ALTERNATIVES)) {
+      if (required.every((cmd) => commands.includes(cmd))) ranges.add(step);
+    }
+    const text = commands.join('\n');
     for (const m of text.matchAll(/npm run ([a-z][a-z0-9:_-]*)/g)) scripts.add(m[1]);
     /* 裸 `npm test`（不带 run）也算一道门禁，但要和 `npm run xxx` 分开算。
      *
@@ -660,7 +679,7 @@ export function extractGateCommands(yml) {
      *
      * 实测踩过：把 `npm test` 改成 `npm test --if-present`，
      * 本检查仍报「齐全」，exit 0。判据匹配了字面量，没匹配语义。 */
-    const testMatches = [...text.matchAll(/(?:^|[;&|\n]\s*|\s)npm test(?![\w-])((?:\s+[^\s;&|]+)*)/g)];
+    const testMatches = text.matchAll(/(?:^|&&)[ \t]*npm test((?:[ \t]+[^\s;&|]+)*)[ \t]*(?=&&|$)/gm);
     for (const m of testMatches) {
       const flags = m[1] ?? '';
       /* `--if-present` / `--if-present=true` / `-if-present` 都算「可跳过」。 */
@@ -668,7 +687,7 @@ export function extractGateCommands(yml) {
       tests += 1;
     }
   }
-  return { scripts: [...scripts], tests };
+  return { scripts: [...scripts], tests, ranges: [...ranges] };
 }
 
 /**
@@ -682,38 +701,27 @@ export function extractGateCommands(yml) {
  */
 export function verifyCiAlignment() {
   const pkg = JSON.parse(readFileSync(join(PACKAGE_ROOT, 'package.json'), 'utf8'));
-  const yml = readFileSync(join(WORKFLOW_DIR, 'verify.yml'), 'utf8');
+  const file = join(WORKFLOW_DIR, 'verify.yml');
+  const yml = existsSync(file) ? readFileSync(file, 'utf8') : '';
 
   const localSteps = pkg.scripts.check
     .split('&&')
     .map((s) => s.trim().replace(/^npm run /, ''))
-    .filter((s) => s !== '' && s !== 'npm test');
+    .filter(Boolean);
 
-  /* CI 里真正**执行**的 `npm run X`。
-   *
-   * 只认会被执行的 `run:` 内容 —— 不能扫全文。
-   * 故障注入实测：把某一步的 `run: npm run text:integrity` 换成一行
-   * **注释**（`# 文本完整性（这里本该有 npm run text:integrity）`）时，
-   * 扫全文的实现仍然判定「已覆盖」而全绿。那正是本门禁要抓的那类缺陷
-   * 自己漏掉了 —— 门禁能抓别人，抓不到自己。
-   *
-   * 所以判据是：`npm run X` 出现在某个 `run:` 的内容里，而不是出现在任何位置。
-   */
-  /* `run:` 里可能有多个命令：`npm run a && npm run b`。要全部抓到。
-   *
-   * 第一版用 `/^\s*run:.*?npm run (\w+)/` 之类：其中的 `(?:.*&&\s*)?`
-   * 是可选的而 `.*` 又能吃到行尾，于是总是只抓到**最后一个**命令，
-   * 前面的被漏掉 —— CI 里用 && 写法的门禁会被误报成「缺失」，
-   * 让人去改本来正确的 CI。改成「先取行、再在行内抓全部」。 */
-  const { scripts } = extractGateCommands(yml);
-  const ciHas = scripts;
+  const { scripts, tests, ranges } = extractGateCommands(verifySteps(yml));
+  /* 直接跑 :last 会漏掉同一 push 中更早的提交，不能当成区间命令。 */
+  const ciHas = scripts.filter((step) => !Object.hasOwn(CI_ALTERNATIVES, step));
+  ciHas.push(...ranges);
+  if (tests > 0) ciHas.push('npm test');
 
   const missing = [];
   for (const step of localSteps) {
     if (ciHas.includes(step)) continue;
-    const why = CI_ALTERNATIVES[step];
-    if (why !== undefined) continue;
-    missing.push({ step, why: 'CI 里找不到这一步，且没有已记录的等价替代' });
+    const why = Object.hasOwn(CI_ALTERNATIVES, step)
+      ? `verify 必须在同一步执行两种范围检查：${CI_ALTERNATIVES[step].join(' 和 ')}`
+      : 'verify job 里找不到这一步';
+    missing.push({ step, why });
   }
 
   /* CI 跑了但本地链没有的 —— 只报告，不判失败。
@@ -750,7 +758,7 @@ export function listWorkflowFiles() {
  * }} 结果。
  */
 export function verifyAll() {
-  const localSteps = verifyCiAlignment().steps;
+  const primary = verifyCiAlignment();
   const files = listWorkflowFiles();
 
   /* 没登记的 workflow：不猜它的口径，但要**说出来**。
@@ -776,36 +784,16 @@ export function verifyAll() {
       continue;
     }
     const found = readFileSync(file, 'utf8');
-    /* 预览里碰巧有同名命令，不能算同步快照已经验过。 */
-    const { scripts, tests } = extractGateCommands(spec.mode === 'subset' ? syncCandidate(found).gate : found);
-
-    /* mode 'all'   —— 本地链每一步都要在（CI_ALTERNATIVES 已登记的除外）。
-       mode 'subset' —— 只要 required 里的都在。
-
-       ⚠️ 两种口径的豁免来源**必须分开**，不能共用：
-       `CI_ALTERNATIVES['npm test']` 那条说的是「verify.yml 里 npm test 有独立
-       的、判据更强的步骤（前后各断言一次 vendored 未被改动）」，而
-       upstream-sync.yml 里就是一行裸 `npm test`，没有任何额外断言。
-       共用豁免表会让 subset 模式把 `npm test` 永久豁免掉 ——
-       故障注入实测：删掉那行 `npm test` 后整条链仍然 exit 0。
-       所以 subset 只认自己的 `spec.exempt`。 */
-    const have = new Set(scripts);
-    if (tests > 0) have.add('npm test');
-    const wanted = spec.mode === 'all' ? localSteps : spec.required;
-    const exempt = new Set(spec.mode === 'all'
-      ? [...spec.exempt, ...Object.keys(CI_ALTERNATIVES)]
-      : spec.exempt);
-
-    const wfMissing = [];
-    for (const step of wanted) {
-      if (have.has(step)) continue;
-      if (exempt.has(step)) continue;
-      wfMissing.push({
-        step,
-        why: spec.mode === 'all'
-          ? `${spec.file} 里找不到这一步，且没有已记录的等价替代`
-          : `${spec.file} 的同步候选缺少这一步（升版预览的同名命令不算）`
-      });
+    const wfMissing = spec.mode === 'all' ? primary.missing : [];
+    if (spec.mode === 'subset') {
+      /* 只认同步候选里的命令；既不继承主验证的替代命令，也不借用升版预览。 */
+      const { scripts, tests } = extractGateCommands(syncCandidate(found).gate);
+      const have = new Set(scripts);
+      if (tests > 0) have.add('npm test');
+      for (const step of spec.required) {
+        if (have.has(step) || spec.exempt.includes(step)) continue;
+        wfMissing.push({ step, why: `${spec.file} 的同步候选缺少这一步（升版预览的同名命令不算）` });
+      }
     }
     workflows.push({ file: spec.file, mode: spec.mode, missing: wfMissing });
 
@@ -815,12 +803,8 @@ export function verifyAll() {
     }
   }
 
-  const primary = verifyCiAlignment();
   return {
-    steps: primary.steps,
-    ciHas: primary.ciHas,
-    missing: primary.missing,
-    extra: primary.extra,
+    ...primary,
     workflows,
     unsafe,
     unknown,
@@ -931,9 +915,9 @@ export function verifyReadOnlyChain() {
 
 function main() {
   const result = verifyAll();
-  const enforced = result.steps.filter((s) => CI_ALTERNATIVES[s] === undefined);
+  const enforced = result.steps.filter((s) => !Object.hasOwn(CI_ALTERNATIVES, s));
 
-  const wfMissing = result.workflows.flatMap((w) =>
+  const wfMissing = result.workflows.filter((w) => w.mode === 'subset').flatMap((w) =>
     w.missing.map((m) => ({ ...m, file: w.file })));
   /* 未登记的 workflow 只**报出来**，不判失败。
      判失败的理由不成立：新增一个纯发布/纯通知型 workflow（比如只发 release 通知）
@@ -962,7 +946,7 @@ function main() {
   if (result.missing.length > 0) {
     console.error(`门禁未对齐：${result.missing.length} 道本地门禁没有在 CI 里执行`);
     for (const { step, why } of result.missing) {
-      console.error(`  ✖ ${step}`);
+      console.error(`  ✖ verify.yml：${step}`);
       console.error(`      ${why}`);
     }
     console.error('');
@@ -971,7 +955,7 @@ function main() {
     console.error('');
     console.error('  修：把该步骤加进 .github/workflows/verify.yml 的 verify job。');
     console.error('      若 CI 用的是更强的判据（如用 event.before 覆盖整个 push），');
-    console.error('      请在 tools/ci-alignment.mjs 的 CI_ALTERNATIVES 里登记理由。');
+    console.error('      请在 tools/ci-alignment.mjs 的 CI_ALTERNATIVES 里登记实际命令。');
   }
 
   if (wfMissing.length > 0) {

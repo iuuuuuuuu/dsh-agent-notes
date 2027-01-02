@@ -55,7 +55,13 @@ const WORKFLOW = join(PACKAGE_ROOT, '.github', 'workflows', 'verify.yml');
 | `verify.yml` | `mode: 'all'` | 本地 `check` 链每一步 |
 | `upstream-sync.yml` | `mode: 'subset'` | `verify` / `notes:gate` / `npm test` / `gate:fault-injection` |
 
-**subset 的豁免逐条写了理由**，不是笼统一句「不需要」：
+主验证只认 `jobs.verify.steps` 中的 `run` 命令。`npm test` 是本地链的一步，
+不能由其他 job 的测试代替。笔记覆盖与关联在本地用 `:last`；CI 在同一步
+用 `--range` 检查整个 push 或 PR，缺少基点时才退回 `HEAD~1..HEAD`。
+两种范围的命令都要有。只登记替代理由时，删掉上述三步中的任意一步，
+`ci:align` 仍然退出 0。
+
+**旧同步流程的 subset 豁免理由**（现由上方的同步候选决定取代）：
 
 - `notices:check` / `md:links` —— 判上游 vendored 内容与第三方归属。上游内容
   由 `sync-upstream` 按 ref 与哈希保证，归属声明只针对本仓库引入的依赖。
@@ -113,6 +119,7 @@ tests += [...text.matchAll(/(^|[;&|\n]\s*|\s)npm test(\s|$)/g)].length;
 
 ## Consequences
 
+- 主验证缺步骤会直接报出本地门禁名。检查只识别仓库当前的缩进和范围命令，不推演 shell 分支；拆分范围步骤或更换基点变量时需同步改判据和用例。
 - **收益**：保护发布的那道门禁**第一次有人保护**。删它、改成可跳过、把门禁挪到 push 之后、删任一条安全属性 —— 全部会红。
 - **收益**：`ci-alignment` 从「查一个文件」变成「查所有 workflow」，新增 workflow 会被报出来（即使不判红）。
 - **代价与已知上限**：6 条安全属性是**硬编码的期望值**，若将来 workflow 该改（比如加了第三个 job），要先改这里。**但这正是它的价值** —— 想改就得看见这条断言。
@@ -123,12 +130,14 @@ tests += [...text.matchAll(/(^|[;&|\n]\s*|\s)npm test(\s|$)/g)].length;
 ## Verification
 
 ```sh
-npm run ci:align      # 现在查两个 workflow + 6 条安全属性
-node --test tools/ci-alignment.test.mjs   # 18 个用例
-npm run check                              # exit 0（312 测试）
+npm run ci:align
+node --test tools/ci-alignment.test.mjs
 ```
 
-**我自己独立做的故障注入**（不凭执行者汇报），9/9 全部符合预期：
+真实工作流应退出 0。分别删除 `verify` 的 `npm test`、覆盖或关联步骤，或将整步移到其他 job，
+六次都应退出 1 并点名缺失项。把范围命令写成注释、改回只查最后一次提交也不能通过。
+
+**旧同步流程的故障注入**，9/9 全部符合预期：
 
 | 注入 | 期望 | 实际 |
 |---|---|---|
