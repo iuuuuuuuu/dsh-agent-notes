@@ -16,31 +16,17 @@
  * 而多轮对话里它一定会忘。** 规范自己承认这一点，却没有给出兜底。
  *
  * 所以这里把「要不要写」从语义判断降级成**机械可判定的路径规则**：
- * 只要改动命中受管路径，同一次提交里就必须有 `.agents/notes/` 的变更。
+ * 改动命中受管路径，同一次提交要带笔记，或用自己的 Note-Ref / Note-Skip 说明。
  *
- * ## 判定口径（刻意保守，宁少报不多报）
+ * ## 判定口径
  *
- * 命中即要求笔记：
- *   - `lib/**`            插件运行时行为
- *   - `tools/**`          工具链与门禁
- *   - `.github/**`        CI 流程
- *   - `skills/agent-notes/**`   vendored 内容（正常由 sync 维护，手改必须解释）
- *
- * 明确**不要求**（否则门禁会被噪音淹没，最后被 --no-verify 绕过）：
- *   - `.agents/notes/**`  笔记本身
- *   - `CHANGELOG.md` / `README*.md` / `LICENSE`   文档
- *   - `package.json` / `upstream.json` / `tools/upstream-manifest.json`
- *     版本号、上游 ref、清单摘要 —— 这些是 `sync` / `bump-version` 的
- *     机械产物，写笔记反而是噪音（见规范里的「机械改动严禁立笔记」）
- *     ⚠️ 但 `tools/upstream-manifest.json` 在 `tools/**` 之下，
- *     所以下面用**显式豁免表**在路径命中之后再做减法。
- *   - `.probe/**` 等临时目录（通常已被 .gitignore 排除）
+ * 从暂存索引或每个被检提交推断含源码的顶层目录与仓库根源码文件，另查流程文件、
+ * 清单和显式受管文件。豁免笔记树、文档/依赖目录和机械产物，详见下方路径规则。
  *
  * ## 为什么做成「路径白名单」而不是「判断这次改动是否非平凡」
  *
- * 后者需要理解 diff 语义，做不到可靠。而路径白名单的**误报方向是安全的**：
- * 它只会多要求笔记，不会漏要求。真正不该写的改动可以走豁免标记（见下），
- * 而不是让门禁去猜。
+ * 后者需要理解 diff 语义。路径规则能在每个快照重现判定：不明目录给出告警，
+ * 机械改动可明确说明，不让门禁猜测动机。
  *
  * ## 用法
  *
@@ -49,23 +35,15 @@
  *   node <脚本路径> --since <base-ref>   # 只检查「本 PR 自己带来的提交」：
  *                                        #   先 git merge-base <base-ref> HEAD
  *                                        #   求分叉点，再查 <分叉点>..HEAD
- *   node <脚本路径> --config <file>      # 显式指定配置（默认读仓库根的
- *                                        #   .agents/notes-coverage.json）
+ *   node <脚本路径> --config <file>      # 显式指定配置，优先于当前索引或各自提交的
+ *                                        #   .agents/notes-coverage.json
  *
  * ## `--range` 与 `--since` 的区别（别用错，那是两种不同的问题）
  *
- * `--range A..B` 是**字面**区间：git 怎么解释就怎么查。用它接 CI 时会把
- * **别人的老提交也一起查** —— 而老仓库里往往有大量「改了代码但当时还没这道
- * 门禁」的提交，于是第一次接这道门禁就必红，红的是历史而不是这次 PR。
- * 那道红既改不动（要补几百篇笔记）又拦不住任何东西，最后只会被人 `--no-verify`
- * 关掉 —— 门禁等于没装。
- *
- * `--since <base-ref>`（CI 里通常传 `${{ github.event.pull_request.base.sha }}`
- * 或 `origin/main`）是**语义**区间：先求分叉点 `git merge-base <base-ref> HEAD`，
- * 只查 `<分叉点>..HEAD` —— 也就是「这次 PR 自己带来的提交」。
- * 「没接门禁之前的老账」不在它职责范围内，这才是接得上去的那道门禁。
- *
- * 两者都逐个提交判定（一个提交带的笔记不能替另一个提交顶账）。
+ * `--range A..B` 按 Git 的字面区间检查。`--since <base-ref>` 先求与 HEAD 的
+ * 分叉点，再查 `<分叉点>..HEAD`。只有一个分叉点时，直接给 `<base-ref>..HEAD`
+ * 也会得到相同的提交集合；若传入的区间起点更早，就可能包含接入门禁前的旧提交。
+ * 两者都按各自提交的清单、规则和说明判定，不能替另一个提交顶账。
  *
  * 分叉点求不出来时**判失败并说明原因**（退出码 2）：不是 git 仓库、
  * base-ref 不存在、浅克隆缺对象、空仓库（HEAD 尚未诞生）——
@@ -77,9 +55,10 @@
  * 退出码：0=通过（该写的都写了，或本来就不需要写）；1=有改动缺笔记；2=无法判定。
  * **2 也必须算失败** —— 「查不到」绝不能当成「没问题」。
  */
+import { isUtf8 } from 'node:buffer';
 import { spawnSync } from 'node:child_process';
-import { existsSync, readFileSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { readFileSync } from 'node:fs';
+import { posix, resolve, win32 } from 'node:path';
 
 /**
  * 默认的「受管路径」判定：**靠仓库自身的结构自动推断，不写死任何路径**。
@@ -93,21 +72,16 @@ import { join, resolve } from 'node:path';
  *
  * 1. **源码目录**：顶层目录下若存在常见源码后缀的文件，视为源码目录
  *    （`lib/`、`src/`、`app/`、`crates/`、`packages/` 等都会被认出来）。
- * 2. **配置文件**：仓库根的清单/配置（`package.json`、`pubspec.yaml`、
+ * 2. **配置文件**：仓库根的清单/配置（`tsconfig.json`、`pubspec.yaml`、
  *    `Cargo.toml`、`go.mod`…）改动属于工具链变更。
- * 3. **流程文件**：`AGENTS.md` / `CLAUDE.md` / `.github/` 定义规则本身。
+ * 3. **流程文件**：`AGENTS.md` / `CLAUDE.md` / `.github/workflows/` 定义规则本身。
  * 4. **文档目录**：`docs/` 下的**计划与工作日志**不算决策笔记的替代品，
  *    所以默认**不**要求笔记（见 EXEMPT_PREFIXES），否则每天的计划更新
  *    都会被逼着立一篇，噪音立刻淹掉真信号。
  *
- * 这个默认值可以被配置文件覆盖（见 loadConfig），覆盖时**整体替换**而不是
- * 叠加 —— 半叠加最容易产生「我以为配了、其实没配」的错觉。
+ * `sourceDirs` 显式替换自动推断，`noteDirs` 替换默认笔记根；`managedFiles` 和
+ * `exemptFiles` 额外指定单个文件。
  */
-const DEFAULT_SOURCE_DIR_HINTS = Object.freeze([
-  'lib', 'src', 'app', 'apps', 'packages', 'crates', 'core',
-  'test', 'tests', 'spec', 'scripts', 'tools', 'bin',
-  'android', 'ios', 'macos', 'windows', 'linux', 'web'
-]);
 
 /**
  * 常见源码文件后缀。用来判断某个顶层目录里到底有没有代码。
@@ -226,7 +200,8 @@ const DEFAULT_EXEMPT_FILES = Object.freeze([
  * 或纯粹调整注释）。没有合法出口的门禁只会被非法出口（--no-verify）绕过，
  * 那样连检查都跑不起来了。
  */
-const SKIP_MARKER = /^Note-Skip:\s*(\S.*)$/m;
+// `.` 不跨行，`\S` 要求本行确有内容。空模板行不能把下一行的正文或 Note-Ref 当成理由。
+const SKIP_MARKER = /^Note-Skip:(.*\S.*)$/m;
 
 /**
  * 「这个提交属于**已经记录过的那篇决策**」的标记。
@@ -241,30 +216,31 @@ const SKIP_MARKER = /^Note-Skip:\s*(\S.*)$/m;
  *
  * `Note-Ref:` 给第三条路：**声明这次提交属于已有那篇**。
  * 与 `Note-Skip` 的区别是它指向具体一段论证，而且**要能被核对**
- * （路径必须存在、必须在 .agents/notes 下）—— 不是一句"我觉得不用写"。
+ * （路径必须存在于本次快照、属于配置的笔记根）—— 不是一句"我觉得不用写"。
  */
-const NOTE_REF_MARKER = /^Note-Ref:\s*(\S.*)$/m;
+const NOTE_REF_MARKER = /^Note-Ref:(.*\S.*)$/m;
 
-/**
- * 校验 `Note-Ref:` 指向的笔记。
- *
- * 失败方向一律是「不通过」：路径不存在、不在笔记树里、不是 .md，
- * 都当作**没有**这个标记 —— 否则它就是比 Note-Skip 更廉价的后门。
- *
- * @param {string} value 标记里的路径（相对仓库根）。
- * @returns {{ ok: boolean, path?: string, reason?: string }} 校验结果。
- */
-function resolveNoteRef(value) {
-  const rel = String(value ?? '').trim().replace(/\\/g, '/');
-  if (rel === '') return { ok: false, reason: 'Note-Ref 为空' };
-  if (!rel.startsWith('.agents/notes/')) {
-    return { ok: false, reason: `Note-Ref 必须指向 .agents/notes/ 下的笔记（收到 ${rel}）` };
+/** 和独立的 supersession 门禁一样，按 Git 路径规范化仓库内的相对目录或文件。 */
+function repoPath(value) {
+  if (!value.trim() || value.includes('\0') || win32.isAbsolute(value)) return undefined;
+  const rel = posix.normalize(value.replaceAll('\\', '/'));
+  return rel === '..' || rel.startsWith('../') ? undefined : rel;
+}
+
+function inNoteTree(path, noteDirs) {
+  // 若明确把仓库根设为笔记根，仍须检查源码，不能豁免整个项目。
+  return noteDirs.some(dir => dir === '.' ? path.endsWith('.md') : path.startsWith(`${dir}/`));
+}
+
+/** Note-Ref 不读工作区：未暂存的文件或后续提交才加入的文件不是既有笔记。 */
+function resolveNoteRef(value, rules) {
+  const rel = repoPath(value.trim());
+  if (!rel || !inNoteTree(rel, rules.noteDirs)) {
+    return { ok: false, reason: `Note-Ref 必须指向笔记目录 ${rules.noteDirs.join('、')} 下的笔记（收到 ${value.trim()}）` };
   }
   if (!rel.endsWith('.md')) return { ok: false, reason: `Note-Ref 必须指向 .md 笔记（收到 ${rel}）` };
-  try {
-    readFileSync(join(repoRoot, rel), 'utf8');
-  } catch {
-    return { ok: false, reason: `Note-Ref 指向的笔记不存在（${rel}）` };
+  if (!rules.markdown.has(rel)) {
+    return { ok: false, reason: `Note-Ref 指向的笔记不存在或不是本次快照的普通文件（${rel}）` };
   }
   return { ok: true, path: rel };
 }
@@ -290,18 +266,19 @@ const MAX_GIT_OUTPUT = 64 * 1024 * 1024;
  * 这个值取自 deepseek-harness 的 change-scope.ts。
  *
  * @param {string[]} args git 参数。
- * @returns {{ ok: boolean, out: string, err: string, statusCode: number|null }} 结果。
+ * @param {{ bytes?: boolean }} [options] 配置使用原始字节，先核对 UTF-8 再解析。
+ * @returns {{ ok: boolean, out: string|Buffer, err: string, statusCode: number|null }} 结果。
  */
-function git(args) {
+function git(args, { bytes = false } = {}) {
   const result = spawnSync('git', args, {
     cwd: process.cwd(),
-    encoding: 'utf8',
+    encoding: bytes ? 'buffer' : 'utf8',
     windowsHide: true,
     maxBuffer: MAX_GIT_OUTPUT
   });
   return {
     ok: result.status === 0,
-    out: String(result.stdout ?? ''),
+    out: result.stdout ?? '',
     err: String(result.stderr ?? ''),
     /* git 失败时 status 才是有意义的诊断（例如浅克隆缺对象是 128）；
        被信号杀掉时为 null，调用方拼成 `exit=null` 照样能看出来不是正常退出。 */
@@ -310,7 +287,8 @@ function git(args) {
 }
 
 /**
- * 跑 `git diff` 并返回路径列表。
+ * 暂存区比较索引；区间只比较 Git 树。无父提交时 `git diff <sha>^!` 实际会与工作区比较，
+ * 所以使用 `diff-tree --root` 对比空树。`--cc` 保留合并口径：只查相对所有父提交都改了的路径。
  *
  * ## 为什么带这一串 flag（全部来自 deepseek-harness 的 change-scope.ts）
  *
@@ -329,19 +307,21 @@ function git(args) {
  *   让 submodule 变更从列表里消失。
  * - 结尾的 `--`：防参数被当成路径。
  *
- * @param {string[]} args diff 的其余参数（如 --cached、--diff-filter）。
+ * @param {string} [revision] 指定时为被检提交，否则检查暂存区。
  * @returns {{ ok: boolean, files: string[] | undefined, err: string }} 路径列表。
  */
-function diffPaths(args) {
+function diffPaths(revision) {
+  const command = revision ? ['diff-tree', '--root', '-r', '--cc', '--no-commit-id'] : ['diff', '--cached'];
   const result = git([
-    'diff',
+    '-C', repoRoot, ...command,
     '--no-ext-diff',
     '--no-textconv',
     '--no-renames',
     '--ignore-submodules=none',
     '--name-status',
     '-z',
-    ...args,
+    '--diff-filter=ACMR', // 删除旧笔记不算同批带了笔记。
+    ...(revision ? [revision] : []),
     '--'
   ]);
   if (!result.ok) return { ok: false, files: undefined, err: result.err };
@@ -362,7 +342,7 @@ function diffPaths(args) {
  *
  * @param {string[]} argv 命令行参数。
  * @returns {{ mode: 'staged'|'range', label: string, files?: string[],
- *             commits?: {sha: string, subject: string}[],
+ *             commits?: {sha: string, subject: string, body: string}[],
  *             reason?: string }} 检查目标。
  */
 function collectTargets(argv) {
@@ -417,9 +397,8 @@ function collectTargets(argv) {
     return collectRangeCommits(spec, spec);
   }
 
-  /* 本地：默认看暂存区（commit-msg 钩子的语义）。
-     过滤删除（D）：删一篇旧笔记配合任意受管改动就能过门禁 —— 实测确认是后门。 */
-  const result = diffPaths(['--cached', '--diff-filter=ACMR']);
+  /* 本地：默认看暂存区（commit-msg 钩子的语义）。 */
+  const result = diffPaths();
   if (!result.ok) {
     return { mode: 'staged', label: '暂存区', reason: `git diff --cached 失败: ${result.err.trim()}` };
   }
@@ -463,48 +442,25 @@ function resolveMergeBase(baseRef) {
 /**
  * 按字面区间 `A..B` 收集提交，供区间模式逐个判定。
  *
- * @param {string} spec rev-list 区间（字面，不做 merge-base 推导）。
+ * @param {string} spec Git 区间（字面，不做 merge-base 推导）。
  * @param {string} label 报告里显示的检查范围说明。
- * @returns {{ mode: 'range', label: string, commits?: {sha: string, subject: string}[], reason?: string }} 检查目标。
+ * @returns {{ mode: 'range', label: string, commits?: {sha: string, subject: string, body: string}[], reason?: string }} 检查目标。
  */
 function collectRangeCommits(spec, label) {
-  const listed = git(['rev-list', '--reverse', spec]);
-  if (!listed.ok) {
-    return { mode: 'range', label, reason: `git rev-list 失败: ${listed.err.trim()}` };
+  // 提交说明允许换行。按 NUL 一次分隔出各自的哈希、主题、正文，不逐条启动 git log。
+  const listed = git([
+    'log', '--reverse', '--no-show-signature', '--no-notes', '-z', '--format=%H%x00%s%x00%B', spec, '--'
+  ]);
+  if (!listed.ok) return { mode: 'range', label, reason: `git log 失败: ${listed.err.trim()}` };
+  const fields = listed.out.split('\0');
+  if (fields.pop() !== '' || fields.length % 3 !== 0) {
+    return { mode: 'range', label, reason: 'git log 提交说明不完整' };
   }
-  const commits = splitLines(listed.out).map((sha) => ({
-    sha,
-    subject: git(['log', '-1', '--format=%s', sha]).out.trim()
-  }));
+  const commits = [];
+  for (let i = 0; i < fields.length; i += 3) {
+    commits.push({ sha: fields[i], subject: fields[i + 1], body: fields[i + 2] });
+  }
   return { mode: 'range', label, commits };
-}
-
-/**
- * 取某个提交自己改动的文件（相对它的父提交）。
- *
- * 用 `<sha>^!` 而不是 `<sha>..<sha>`：后者是空集。
- * 首个提交没有父提交，`^!` 会自然退化成「该提交本身引入的全部文件」。
- *
- * @param {string} sha 提交 sha。
- * @returns {{ files: string[] | undefined, reason?: string }} 文件列表。
- */
-function filesOfCommit(sha) {
-  /* 过滤删除（D）：删除一篇笔记不能算「带了笔记」。 */
-  const result = diffPaths(['--diff-filter=ACMR', `${sha}^!`]);
-  if (!result.ok) {
-    return { files: undefined, reason: `git diff ${sha}^! 失败: ${result.err.trim()}` };
-  }
-  return { files: result.files };
-}
-
-/**
- * 按行切分并去掉空项。
- *
- * @param {string} text 原始输出。
- * @returns {string[]} 路径列表。
- */
-function splitLines(text) {
-  return text.split('\n').map((line) => line.trim()).filter((line) => line !== '');
 }
 
 /**
@@ -559,18 +515,17 @@ function statusLinesZ(text) {
  *   1. 笔记目录自身（写笔记不需要再写笔记）→ 不要求
  *   2. 显式豁免的精确文件（生成物、锁文件）→ 不要求
  *   3. 豁免前缀（`docs/`、依赖目录等）→ 不要求
- *   4. 流程文件（`AGENTS.md`、`.github/workflows`…）→ 要求
- *   5. 仓库根清单（`pubspec.yaml`、`Cargo.toml`…）→ 要求
- *   6. 检测出的源码目录下的文件 → 要求
- *   7. 其余 → 不要求
+ *   4. 显式受管、流程文件或根清单 → 要求
+ *   5. 检测出的根目录源码或源码目录下的文件 → 要求
+ *   6. 其余 → 不要求
  *
  * @param {string} path 仓库相对路径。
- * @param {{exemptFiles: string[], sourceDirs: string[], noteDirs: string[]}} rules 生效规则。
+ * @param {ReturnType<typeof rulesFor>} rules 生效规则。
  * @returns {boolean} 是否受管。
  */
 function isManaged(path, rules) {
   /* 笔记目录自身永远不要求笔记 —— 否则「补一篇笔记」这件事本身又需要一篇笔记。 */
-  if (rules.noteDirs.some((dir) => path.startsWith(`${dir.replace(/\/$/, '')}/`))) return false;
+  if (inNoteTree(path, rules.noteDirs)) return false;
   if (rules.exemptFiles.includes(path)) return false;
   if (EXEMPT_PREFIXES.some((prefix) => path.startsWith(prefix))) return false;
   if (rules.managedFiles.includes(path)) return true;
@@ -610,8 +565,8 @@ function detectRootSourceFiles(trackedFiles) {
 /**
  * 推断仓库里哪些顶层目录是「源码目录」。
  *
- * 判据是**目录里真有代码**，而不是目录名像不像。做法：对 `git ls-files`
- * 的输出按顶层目录分组，看是否存在常见源码后缀的文件。
+ * 判据是**目录里真有代码**，而不是目录名像不像。对索引或提交清单按顶层目录分组，
+ * 看是否存在常见源码后缀的文件。
  *
  * 为什么不用「目录名在白名单里」这种简单判断：那要求门禁知道每个仓库的
  * 目录习惯（Flutter 用 `lib/`、Rust 用 `crates/`、monorepo 用 `packages/`），
@@ -636,68 +591,110 @@ function detectSourceDirs(trackedFiles) {
   return [...hit].sort();
 }
 
-/**
- * 读取可选配置。
- *
- * 优先级：`--config <file>` > `<仓库根>/.agents/notes-coverage.json` > 默认。
- *
- * 配置里能覆盖的三项（都是**整体替换**，不是追加）：
- *   sourceDirs   源码目录（不写则自动检测）
- *   exemptFiles  额外豁免的精确文件
- *   noteDirs     笔记所在目录（默认 `.agents/notes`）
- *
- * 为什么整体替换：半叠加最容易产生「我以为配了、其实没配」的错觉，
- * 而门禁类工具最怕的就是这种模糊状态。
- *
- * 配置读不出来时**明确失败**（退出码 2），不静默退回默认 ——
- * 那会让人以为配置生效了而其实没有。
- *
- * @param {string} repoRoot 仓库根。
- * @param {string[]} argv 命令行参数。
- * @returns {{config: object|undefined, error?: string}} 配置或错误。
- */
-function loadConfig(repoRoot, argv) {
-  const flag = argv.indexOf('--config');
-  const explicit = flag >= 0 ? argv[flag + 1] : undefined;
-  const implicit = join(repoRoot, '.agents', 'notes-coverage.json');
-  const file = typeof explicit === 'string' && explicit !== ''
-    ? resolve(repoRoot, explicit)
-    : (existsSync(implicit) ? implicit : undefined);
-  if (file === undefined) return { config: {} };
+const CONFIG_PATH = '.agents/notes-coverage.json';
+const configCache = new Map();
 
+/** 显式文件和快照中的配置使用同一判据；只在配置确实缺失时采用默认规则。 */
+function loadConfig(bytes, file) {
+  if (!isUtf8(bytes)) throw new Error(`配置 ${file} 不是合法的 UTF-8`);
   let raw;
   try {
-    raw = JSON.parse(readFileSync(file, 'utf8'));
+    raw = JSON.parse(bytes.toString('utf8'));
   } catch (error) {
-    return { config: undefined, error: `读取配置 ${file} 失败：${error.message}` };
+    if (!(error instanceof SyntaxError)) throw error;
+    throw new Error(`配置 ${file} 不是合法的 JSON`);
   }
   if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) {
-    return { config: undefined, error: `配置 ${file} 必须是一个 JSON 对象。` };
+    throw new Error(`配置 ${file} 必须是一个 JSON 对象`);
   }
-  const config = { path: file };
   for (const key of ['sourceDirs', 'exemptFiles', 'managedFiles', 'noteDirs']) {
-    if (raw[key] === undefined) continue;
-    if (!Array.isArray(raw[key]) || raw[key].some((v) => typeof v !== 'string')) {
-      return { config: undefined, error: `配置项 ${key} 必须是字符串数组。` };
+    const values = raw[key];
+    if (values !== undefined && (!Array.isArray(values) || values.some(value => typeof value !== 'string'))) {
+      throw new Error(`配置 ${file} 中的 ${key} 必须是字符串数组`);
     }
-    config[key] = raw[key];
   }
-  return { config };
+  if (raw.noteDirs !== undefined) {
+    if (!raw.noteDirs.length) throw new Error(`配置 ${file} 中的 noteDirs 不能为空数组`);
+    raw.noteDirs = raw.noteDirs.map(dir => {
+      const root = repoPath(dir);
+      if (!root) throw new Error(`配置 ${file} 中的 noteDirs 必须指定非空的仓库相对目录`);
+      return root.replace(/\/$/, '');
+    });
+  }
+  return raw;
+}
+
+/** 同一段历史常共用一个配置对象；只按 blob 标识复用配置，不复用另一棵树的路径。 */
+function snapshotConfig(oid) {
+  if (!oid) return {};
+  if (!configCache.has(oid)) {
+    const blob = git(['cat-file', 'blob', oid], { bytes: true });
+    if (!blob.ok) throw new Error(`读取配置 ${CONFIG_PATH} 失败：${blob.err.trim()}`);
+    configCache.set(oid, loadConfig(blob.out, CONFIG_PATH));
+  }
+  return configCache.get(oid);
+}
+
+function invalidSnapshot(scope, error) {
+  console.error(`✖ 无法读取${scope}的文件清单或配置，本次检查无效：${error.message}`);
+  console.error('  不以默认值继续。退出码 2。');
+  process.exit(2);
+}
+
+/**
+ * 清单、目录归属和笔记存在性必须来自同一快照。暂存查索引，区间逐个查提交树；
+ * 只枚举 Git 条目，不检出、遍历工作区或逐文件读内容。两种清单都以 NUL 分隔。
+ */
+function rulesFor(revision) {
+  try {
+    const args = revision ? ['ls-tree', '-rz', '--full-tree', revision] : ['ls-files', '--stage', '-z', '--full-name'];
+    const listed = git(['-C', repoRoot, ...args]);
+    if (!listed.ok) throw new Error(`git ${args[0]} 失败：${listed.err.trim()}`);
+
+    const tracked = [];
+    const markdown = new Set();
+    let configOid;
+    for (const record of listed.out.split('\0')) {
+      if (!record) continue;
+      const tab = record.indexOf('\t');
+      if (tab < 0) throw new Error(`git ${args[0]} 返回了无效条目`);
+      const path = record.slice(tab + 1);
+      tracked.push(path);
+      const configEntry = path === CONFIG_PATH || path.startsWith(`${CONFIG_PATH}/`);
+      if (!configEntry && !path.endsWith('.md')) continue;
+
+      // ls-tree: mode type oid；ls-files --stage: mode oid stage。冲突条目不是已交付文件。
+      const [mode, second, third] = record.slice(0, tab).split(' ');
+      const regular = /^100(?:644|755)$/.test(mode) && (revision ? second === 'blob' : third === '0');
+      if (configEntry && !explicitConfig) {
+        if (path !== CONFIG_PATH || !regular) throw new Error(`配置 ${CONFIG_PATH} 必须是已合并的普通文件`);
+        configOid = revision ? third : second;
+      }
+      if (regular && path.endsWith('.md')) markdown.add(path);
+    }
+
+    const config = explicitConfig ?? snapshotConfig(configOid);
+    return {
+      sourceDirs: config.sourceDirs ?? detectSourceDirs(tracked),
+      rootSourceFiles: config.sourceDirs === undefined ? detectRootSourceFiles(tracked) : [],
+      exemptFiles: [...DEFAULT_EXEMPT_FILES, ...(config.exemptFiles ?? [])],
+      managedFiles: config.managedFiles ?? [],
+      noteDirs: config.noteDirs ?? ['.agents/notes'],
+      markdown
+    };
+  } catch (error) {
+    invalidSnapshot(revision ? `提交 ${revision.slice(0, 7)}` : '暂存区', error);
+  }
 }
 
 /**
  * 找出「顶层目录」里的未归类项。
  *
- * 自动检测能覆盖大多数情况，但它仍可能漏：例如一个**新出现的**顶层目录，
- * 里面暂时只有一个 README（没有源码后缀），于是没被认成源码目录，
- * 之后往里加代码就静默不受管。
- *
- * 所以额外做一次显式报告：从本次改动路径里抽顶层目录，凡既不是已检测出的
- * 源码目录、也不在豁免前缀里的，打一条警告。**不失败**（避免误报淹没真问题），
- * 但必须出现在输出里 —— 至少不再无声无息。
+ * 仅有文档的目录可能随项目演进成为源码目录。未归类时只警告；之后每个快照
+ * 仍重新检测，不把今天的源码目录用于判定昨天的文档。
  *
  * @param {string[]} paths 本次改动的仓库相对路径。
- * @param {{sourceDirs: string[]}} rules 生效规则。
+ * @param {ReturnType<typeof rulesFor>} rules 生效规则。
  * @returns {string[]} 未归类的顶层目录名（去重、已排序）。
  */
 function unclassifiedTopDirs(paths, rules) {
@@ -732,16 +729,17 @@ function unclassifiedTopDirs(paths, rules) {
 /**
  * 从提交信息里找放行标记。
  *
+ * @param {string} message 本次提交信息。
  * @returns {string | undefined} 理由；没有标记则为 undefined。
  */
-function skipReason() {
+function skipReason(message) {
   /* 只接受两个来源：环境变量，或 commit-msg 传进来的**本次**提交信息。
      绝不回退去读 `git log -1`（上一次提交）—— 实测确认那是永久后门：
      上一条提交写过 `Note-Skip:`，紧接着毫不相干的改动就被静默放行。
      那比没有门禁更危险，因为看起来还在管。 */
   const fromEnv = process.env.NOTES_COVERAGE_SKIP;
   if (typeof fromEnv === 'string' && fromEnv.trim() !== '') return fromEnv.trim();
-  return SKIP_MARKER.exec(pendingCommitMessage() ?? '')?.[1];
+  return SKIP_MARKER.exec(message)?.[1];
 }
 
 /**
@@ -764,6 +762,9 @@ function pendingCommitMessage() {
   }
 }
 
+/* 仓库根：git 说了算，不靠脚本自己在哪。这样同一份脚本能装进任何仓库。 */
+const repoRootResult = git(['rev-parse', '--show-toplevel']);
+const repoRoot = repoRootResult.ok ? repoRootResult.out.replace(/\r?\n$/, '') : process.cwd();
 const argvAll = process.argv.slice(2);
 const target = collectTargets(argvAll);
 
@@ -783,71 +784,32 @@ if (target.mode === 'range' && target.commits === undefined) {
   process.exit(2);
 }
 
-/* 仓库根：git 说了算，不靠脚本自己在哪。这样同一份脚本能装进任何仓库。 */
-const repoRootResult = git(['rev-parse', '--show-toplevel']);
-const repoRoot = repoRootResult.ok ? repoRootResult.out.trim() : process.cwd();
-
-const { config, error: configError } = loadConfig(repoRoot, argvAll);
-if (config === undefined) {
-  console.error('✖ 配置文件读不出来，本次检查无效。');
-  console.error(`  ${configError}`);
-  console.error('  不以默认值继续 —— 那会让人以为配置生效了而其实没有。退出码 2。');
-  process.exit(2);
-}
-
-/* 生效规则：配置整体替换默认值；源码目录不配则自动检测。 */
-let detected = [];
-let rootSourceFiles = [];
-if (config.sourceDirs === undefined) {
-  const listed = git(['ls-files']);
-  if (!listed.ok) {
-    console.error('✖ 读不到仓库文件列表（git ls-files 失败），无法推断源码目录。');
-    console.error('  这不是「已合规」—— 本次检查无效，退出码 2。');
-    process.exit(2);
+/* 显式 --config 是调用方指定的外部规则，按仓库根解析一次；默认配置只从被检快照取。 */
+const configFlag = argvAll.indexOf('--config');
+let explicitConfig;
+if (configFlag >= 0) {
+  try {
+    const value = argvAll[configFlag + 1];
+    if (!value || value.startsWith('--')) throw new Error('--config 后面缺少配置文件路径');
+    const file = resolve(repoRoot, value);
+    explicitConfig = loadConfig(readFileSync(file), file);
+  } catch (error) {
+    invalidSnapshot('显式 --config', error);
   }
-  const tracked = splitLines(listed.out);
-  detected = detectSourceDirs(tracked);
-  /* 根目录的源码文件不属于任何顶层目录，单独收 —— 单文件项目很常见。 */
-  rootSourceFiles = detectRootSourceFiles(tracked);
-}
-const noteDirs = config.noteDirs ?? ['.agents/notes'];
-const rules = {
-  sourceDirs: config.sourceDirs ?? detected,
-  rootSourceFiles,
-  exemptFiles: [...DEFAULT_EXEMPT_FILES, ...(config.exemptFiles ?? [])],
-  managedFiles: config.managedFiles ?? [],
-  noteDirs
-};
-const noteDir = noteDirs[0] ?? '.agents/notes';
-const notePrefix = `${noteDir.replace(/\/$/, '')}/`;
-
-/**
- * 判断一批文件是否「有受管改动但没带笔记」。
- *
- * @param {string[]} files 这批改动的文件。
- * @returns {{ managed: string[], hasNote: boolean, ok: boolean }} 判定结果。
- */
-function evaluate(files) {
-  const managed = files.filter((path) => isManaged(path, rules));
-  const hasNote = files.some((path) => path.startsWith(notePrefix) && path.endsWith('.md'));
-  return { managed, hasNote, ok: managed.length === 0 || hasNote };
 }
 
-/**
- * 报告未归类的顶层目录（不失败，只提示）。
- *
- * 自动检测能覆盖大多数情况，但仍可能漏：新出现的顶层目录若暂时没有源码
- * 文件，就不算源码目录，之后往里加代码会静默不受管。这里让它露一面。
- *
- * @param {string[]} files 要检查的文件。
- */
-function warnUnclassified(files) {
-  const stray = unclassifiedTopDirs(files, rules);
+function evaluate(files, rules) {
+  const managed = files.filter(path => isManaged(path, rules));
+  const hasNote = files.some(path => rules.markdown.has(path) && inNoteTree(path, rules.noteDirs));
+  return { managed, ok: managed.length === 0 || hasNote, stray: unclassifiedTopDirs(files, rules) };
+}
+
+/** 未归类的顶层目录只警告；区间按各自提交的归属判定，再去重报告。 */
+function warnUnclassified(stray) {
   if (stray.length === 0) return;
-  console.error(`⚠ 以下顶层目录没被识别为受管，本次未检查：${stray.join('、')}`);
-  console.error('  若它们属于源码/工具链，在仓库根加 .agents/notes-coverage.json：');
-  console.error('    { "sourceDirs": ["你的目录", ...] }');
-  console.error('  否则那个目录会一直被静默放行。');
+  console.error(`⚠ 以下顶层目录在所查快照中没被识别为受管：${stray.join('、')}`);
+  console.error('  若有遗漏，在仓库根 .agents/notes-coverage.json 的 sourceDirs 中列全源码目录。');
+  console.error('  注意：显式 sourceDirs 会替换自动检测结果。');
 }
 
 /**
@@ -855,8 +817,9 @@ function warnUnclassified(files) {
  *
  * @param {string} scope 检查范围说明。
  * @param {string[]} managed 受管文件。
+ * @param {string[]} noteDirs 本次可用的笔记根。
  */
-function explainFailure(scope, managed) {
+function explainFailure(scope, managed, noteDirs) {
   console.error('✖ 有受管路径的改动，但本次没有带决策笔记。');
   console.error('');
   console.error(`  检查范围：${scope}`);
@@ -870,12 +833,13 @@ function explainFailure(scope, managed) {
   console.error('    · 同步 vendored 门禁脚本（决策在上游或本插件仓库记过，这里重复记就是噪声）');
   console.error('    · 改注释、改文档措辞（不改行为）');
   console.error('');
-  console.error('  确属非平凡（改了行为/契约/流程/落盘格式）→ 在 .agents/notes/ 下补一篇');
+  console.error('  确属非平凡（改了行为/契约/流程/落盘格式）→ 在下列任一笔记目录补一篇');
   console.error('（推荐用 agent-notes 技能，含 Problem / Decision / Alternatives considered /');
   console.error('Consequences 四节）：');
   console.error('');
-  console.error('  .agents/notes/{proposed|implemented|rejected|archived}/');
+  for (const dir of noteDirs) console.error(`  ${dir}/{proposed|implemented|rejected|archived}/`);
   console.error('    {feature|bug-fix|simplification|architecture|process|testing}/yyyy-mm-dd-主题.md');
+  console.error('  同一决定的后续提交可用 Note-Ref: <既有笔记的仓库相对路径>。');
   console.error('');
   console.error('跳过就在提交信息里加一行（理由是必填的，写理由这个动作本身就是要你再想一遍）：');
   console.error('');
@@ -888,22 +852,22 @@ function explainFailure(scope, managed) {
    常见形态 —— 也是最需要门禁盯住的形态。所以这里按提交逐个判定。 */
 if (target.mode === 'range') {
   const failures = [];
-  const strayFiles = [];
+  const strayDirs = new Set();
 
   for (const commit of target.commits) {
-    const got = filesOfCommit(commit.sha);
-    if (got.files === undefined) {
+    const got = diffPaths(commit.sha);
+    if (!got.ok) {
       console.error('✖ 无法读取提交内容，本次检查无效。');
-      console.error(`  ${got.reason}`);
+      console.error(`  git diff-tree ${commit.sha} 失败：${got.err.trim()}`);
       process.exit(2);
     }
-    strayFiles.push(...got.files);
-
-    const verdict = evaluate(got.files);
+    const rules = rulesFor(commit.sha);
+    const verdict = evaluate(got.files, rules);
+    for (const dir of verdict.stray) strayDirs.add(dir);
     if (verdict.ok) continue;
 
     /* 每个提交可以用自己的 Note-Skip 放行 —— 但只影响它自己。 */
-    const ownSkip = SKIP_MARKER.exec(git(['log', '-1', '--format=%B', commit.sha]).out)?.[1];
+    const ownSkip = SKIP_MARKER.exec(commit.body)?.[1];
     if (typeof ownSkip === 'string' && ownSkip.trim() !== '') {
       console.log(`  ✔ ${commit.sha.slice(0, 7)} 已用 Note-Skip 放行 —— ${ownSkip.trim()}`);
       continue;
@@ -911,10 +875,9 @@ if (target.mode === 'range') {
 
     /* 或者声明「这次属于已有那篇」。校验失败要**说出来**并继续判红 ——
        不能让一个写错的 Note-Ref 变成绿灯。 */
-    const body = git(['log', '-1', '--format=%B', commit.sha]).out;
-    const ownRef = NOTE_REF_MARKER.exec(body)?.[1];
+    const ownRef = NOTE_REF_MARKER.exec(commit.body)?.[1];
     if (typeof ownRef === 'string' && ownRef.trim() !== '') {
-      const resolved = resolveNoteRef(ownRef);
+      const resolved = resolveNoteRef(ownRef, rules);
       if (resolved.ok) {
         console.log(`  ✔ ${commit.sha.slice(0, 7)} 关联既有笔记 ${resolved.path}（同一决定，不另立）`);
         continue;
@@ -924,15 +887,10 @@ if (target.mode === 'range') {
     failures.push({ sha: commit.sha, subject: commit.subject, managed: verdict.managed });
   }
 
-  warnUnclassified(strayFiles);
+  warnUnclassified([...strayDirs].sort());
 
   if (failures.length === 0) {
-    const stray = unclassifiedTopDirs(strayFiles, rules);
-    void stray;
-    console.log(
-      `笔记覆盖门禁通过（${target.label}）：检查了 ${target.commits.length} 个提交，`
-      + '每次受管改动都同批带了笔记。'
-    );
+    console.log(`笔记覆盖门禁通过（${target.label}）：检查了 ${target.commits.length} 个提交，未发现缺少说明的受管改动。`);
     process.exit(0);
   }
 
@@ -946,18 +904,19 @@ if (target.mode === 'range') {
   }
   console.error('先判断这次该不该写 —— 写一篇凑数的笔记比不写更糟。三个出口：');
   console.error('  ① 确属非平凡 ⇒ amend 一篇笔记进对应提交；');
-  console.error('  ② 同一个决定的后续提交 ⇒ Note-Ref: .agents/notes/<既有那篇>.md（不必再写一篇）；');
+  console.error('  ② 同一个决定的后续提交 ⇒ Note-Ref: <该提交笔记根下的既有笔记路径>（不必再写一篇）；');
   console.error('  ③ 机械改动 ⇒ Note-Skip: <理由>。');
   process.exit(1);
 }
 
 /* ── 暂存区模式（本地 commit-msg 钩子）：合并看这一批 ───────────────── */
 const files = target.files;
-const verdict = evaluate(files);
+const rules = rulesFor();
+const verdict = evaluate(files, rules);
 const label = target.label;
 
 if (verdict.ok) {
-  warnUnclassified(files);
+  warnUnclassified(verdict.stray);
   if (verdict.managed.length === 0) {
     console.log(`笔记覆盖门禁通过（${label}）：改动未命中受管路径，无需笔记。`);
   } else {
@@ -972,9 +931,10 @@ if (verdict.ok) {
 
 /* 先看 Note-Ref：声明「这次属于已有那篇」。与区间模式同一套校验，
    失败时**说出来**并继续判红 —— 写错的 Note-Ref 不能变成绿灯。 */
-const refText = NOTE_REF_MARKER.exec(pendingCommitMessage() ?? '')?.[1];
+const message = pendingCommitMessage() ?? '';
+const refText = NOTE_REF_MARKER.exec(message)?.[1];
 if (typeof refText === 'string' && refText.trim() !== '') {
-  const resolvedRef = resolveNoteRef(refText);
+  const resolvedRef = resolveNoteRef(refText, rules);
   if (resolvedRef.ok) {
     console.log(`笔记覆盖门禁通过（${label}）：关联既有笔记 ${resolvedRef.path}（同一决定，不另立）`);
     process.exit(0);
@@ -982,13 +942,13 @@ if (typeof refText === 'string' && refText.trim() !== '') {
   console.error(`✖ Note-Ref 无效：${resolvedRef.reason}`);
 }
 
-const reasonText = skipReason();
+const reasonText = skipReason(message);
 
 if (typeof reasonText === 'string' && reasonText.trim() !== '') {
   console.log(`笔记覆盖门禁通过（${label}）：已用 Note-Skip 放行 —— ${reasonText.trim()}`);
   process.exit(0);
 }
 
-explainFailure(label, verdict.managed);
-warnUnclassified(files);
+explainFailure(label, verdict.managed, rules.noteDirs);
+warnUnclassified(verdict.stray);
 process.exit(1);

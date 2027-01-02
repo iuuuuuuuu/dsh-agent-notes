@@ -3,22 +3,21 @@
 Status: implemented
 
 > 承接 [笔记覆盖门禁](./2026-10-18-notes-coverage-gate.md)。
-> 那篇把「改了受管文件却没写笔记」变成机械可查，但**没解决「怎么在别人的仓库里接上」**：
-> 它的 `--range A..B` 是字面区间，接 CI 就会去查历史欠账。
+> `--range A..B` 直接使用给定区间；下游只知道基准分支时，`--since` 负责求分叉点。
 
 ## Problem
 
 `tools/notes-coverage.mjs` 原来只有两个入口：暂存区（本地 `commit-msg` 钩子）与 `--range A..B`。
-`--range` 的本义是「git 怎么解释就怎么查」，所以 CI 里传 `origin/main..HEAD` 时**会把分支上的
-老提交一起查**。真实形态是这样的：
+`--range` 直接采用调用方给出的起止点。若 CI 把区间起点设在本次 PR 分叉之前，
+门禁就会把早年的提交一起纳入检查。
 
 一个跑了半年的仓库，历史里有几十个「改了代码、当时还没有这道门禁」的提交。
 接上 CI 的第一天，门禁红在那些提交上 —— 那些红**改不动**（要补几十篇笔记，且补了也不是当时的判断），
 也**拦不住**任何东西（它们已经进了历史）。这种红的结局是确定的：有人加 `--no-verify`、
 有人把这一步从 CI 里删掉，门禁等于没装。
 
-实现在 `WorkbuddySwitchAPi` 的工作树 `wt-port` 上验证过：`--range` 全历史必红，
-而当时**没有任何**入口能表达「只查这次 PR 自己带来的提交」。
+在 `WorkbuddySwitchAPi` 的工作树 `wt-port` 上，按全历史检查就会遇到这个问题。
+下游需要能直接指定基准引用，求不出分叉点时也能区分环境问题和笔记违规。
 
 ## Decision
 
@@ -29,7 +28,8 @@ Status: implemented
    分支没了）、浅克隆缺对象、空仓库 HEAD 未诞生。不静默退化成全历史，也不退化成绿；
 3. `--since` 缺值（漏了、空串、下一个参数是另一个开关）→ 退出 2，**不退回暂存区模式**；
 4. `--since` 与 `--range`（或 `NOTES_COVERAGE_BASE`）同时给 → 退出 2，不替调用者挑一个;
-5. `--range` 的行为一字不改，与 `--since` 的区别写进脚本头的用法段。
+5. `--range` 仍按字面区间选提交。只有一个分叉点时，`<base-ref>..HEAD` 与
+   `<分叉点>..HEAD` 的提交集合相同；差别在于谁负责求分叉点，而非更换判定规则。
 
 ## Alternatives considered
 
@@ -62,15 +62,14 @@ Status: implemented
 - CI 需要能取到分叉点：`actions/checkout` 默认 `fetch-depth: 1` 的浅克隆会**红**（这是刻意的，
   但要写进下游的接入说明 —— 需要 `fetch-depth: 0` 或至少 fetch 到 base）。
 - 多分叉点（criss-cross 历史）时取 `merge-base` 的第一行，区间可能略宽，方向是宁可多查。
-- 「逐个提交判定」意味着一次 PR 里多个提交不能互相顶账；这是既有语义，`--since` 继承它。
-- 本插件自己不用 `--since`（它用暂存区模式），所以这条路径的日常曝光只有测试 ——
-  这也是它必须带真 git 临时仓库用例的原因。
+- 两种区间都按[各自提交的快照](./2026-10-18-notes-coverage-gate.md)取源码目录、笔记根和
+  `Note-Ref` 目标。只按当前工作区或区间右端判定，会让目录迁移前的检查失真。
+- 本仓库的本地钩子检查暂存区，CI 使用 `--range`；`--since` 由临时仓库的分叉用例验证。
 
 ## Verification
 
 ```sh
 node --test tools/notes-coverage.test.mjs
-# tests 31 / pass 31 / fail 0        (exit 0)
 
 node tools/notes-coverage.mjs
 # 笔记覆盖门禁通过（暂存区）：改动未命中受管路径，无需笔记。   (exit 0，默认行为未变)

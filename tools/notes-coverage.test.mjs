@@ -15,7 +15,7 @@
  */
 import { strict as assert } from 'node:assert';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -50,14 +50,15 @@ function makeRepo() {
   return dir;
 }
 
-/**
- * 在临时仓库里造一次提交，返回提交后跑门禁的结果。
- *
- * @param {string} dir 仓库目录。
- * @param {Record<string, string>} files 相对路径 → 内容。
- * @param {string} message 提交信息。
- * @returns {{ code: number, out: string }} 退出码与输出。
- */
+/** 只在 makeRepo 创建的隔离仓库准备输入，允许检查前再单独改变工作区。 */
+function stageFiles(dir, files) {
+  for (const [rel, content] of Object.entries(files)) {
+    const full = join(dir, rel);
+    mkdirSync(join(full, '..'), { recursive: true });
+    writeFileSync(full, content, 'utf8');
+  }
+  execFileSync('git', ['add', '-A'], { cwd: dir, encoding: 'utf8', windowsHide: true });
+}
 
 /**
  * 带提交信息跑一次（等价于 `commit-msg` 钩子：`--staged --message-file <path>`）。
@@ -68,13 +69,7 @@ function makeRepo() {
  * @returns {{ code: number, out: string }} 结果。
  */
 function commitWithMessage(dir, files, message) {
-  const git = (...args) => execFileSync('git', args, { cwd: dir, encoding: 'utf8', windowsHide: true });
-  for (const [rel, content] of Object.entries(files)) {
-    const full = join(dir, rel);
-    mkdirSync(join(full, '..'), { recursive: true });
-    writeFileSync(full, content, 'utf8');
-  }
-  git('add', '-A');
+  stageFiles(dir, files);
   const msgFile = join(dir, '.git', 'COMMIT_EDITMSG_TEST');
   writeFileSync(msgFile, message, 'utf8');
   const result = spawnSync(NODE, [SCRIPT, '--staged', '--message-file', msgFile], {
@@ -85,16 +80,7 @@ function commitWithMessage(dir, files, message) {
 }
 
 function commitAndCheck(dir, files, message) {
-  const git = (...args) => execFileSync('git', args, { cwd: dir, encoding: 'utf8', windowsHide: true });
-  for (const [rel, content] of Object.entries(files)) {
-    const full = join(dir, rel);
-    mkdirSync(join(full, '..'), { recursive: true });
-    writeFileSync(full, content, 'utf8');
-  }
-  git('add', '-A');
-
-  /* 直接把门禁脚本拷进临时仓库，让它以自己的仓库根为准 —— 这样测的
-     正是 pre-commit / CI 会跑的那份代码，而不是被测试文件重新实现一遍。 */
+  stageFiles(dir, files);
   const result = spawnSync(NODE, [SCRIPT, '--staged'], {
     cwd: dir,
     encoding: 'utf8',
@@ -317,7 +303,7 @@ test('notes-coverage: 未归类的顶层目录要显式警告，不能静默放�
   /* 通用化之后，源码目录是**自动检测**出来的（看目录里有没有常见源码后缀），
      所以 apps/ 这类含代码的目录会被正常识别、正常要求笔记。
      真正需要警告的是「检测不出来」的情况：目录里暂时只有非源码文件
-     （纯数据、纯文档），于是不算源码目录 —— 之后往里加代码就会静默不受管。 */
+     （纯数据、纯文档），于是在这一快照中不算源码目录。 */
   const dir = makeRepoWithGate();
   try {
     mkdirSync(join(dir, 'weird'), { recursive: true });
@@ -328,6 +314,7 @@ test('notes-coverage: 未归类的顶层目录要显式警告，不能静默放�
       cwd: dir, encoding: 'utf8', windowsHide: true, env: { ...process.env }
     });
     const out = `${r.stdout ?? ''}${r.stderr ?? ''}`;
+    assert.equal(r.status, 0, out);
     assert.match(out, /weird/, '必须点名出现在输出里');
     assert.match(out, /notes-coverage\.json|sourceDirs/, '必须告诉人怎么修');
   } finally {
@@ -626,11 +613,12 @@ test('notes-coverage: 根目录的非源码文件不受管', () => {
  *
  * @param {string} dir 仓库目录。
  * @param {string[]} args 追加的命令行参数。
+ * @param {string} [cwd] 调用者所在目录。
  * @returns {{ code: number, out: string }} 退出码与合并输出。
  */
-function gateOut(dir, args = []) {
+function gateOut(dir, args = [], cwd = dir) {
   const r = spawnSync(NODE, [join(dir, 'tools', 'notes-coverage.mjs'), ...args], {
-    cwd: dir, encoding: 'utf8', windowsHide: true, env: { ...process.env }
+    cwd, encoding: 'utf8', windowsHide: true, env: { ...process.env }
   });
   return { code: r.status ?? -1, out: `${r.stdout ?? ''}${r.stderr ?? ''}` };
 }
@@ -919,12 +907,7 @@ test('notes-coverage: 拦截文案必须先讲「该不该写」，并点明机�
  */
 function commitReal(dir, files, message) {
   const git = (...args) => execFileSync('git', args, { cwd: dir, encoding: 'utf8', windowsHide: true });
-  for (const [rel, content] of Object.entries(files)) {
-    const full = join(dir, rel);
-    mkdirSync(join(full, '..'), { recursive: true });
-    writeFileSync(full, content, 'utf8');
-  }
-  git('add', '-A');
+  stageFiles(dir, files);
   git('-c', 'user.name=Coverage Test', '-c', 'user.email=coverage@example.invalid',
     '-c', 'commit.gpgsign=false', 'commit', '--no-verify', '-q', '-m', message);
   return git('rev-parse', 'HEAD').trim();
@@ -1010,6 +993,233 @@ test('反证：同一决定的后续提交若既不写笔记也不 Note-Ref，�
     const r = runSince(dir, first);
     assert.notEqual(r.code, 0, `没声明关系就必须红：${r.out}`);
     assert.match(r.out, /没带决策笔记/, r.out);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+const RULES_PATH = '.agents/notes-coverage.json';
+const DECISION = '.agents/notes/implemented/process/2026-01-01-origin.md';
+const NOTE = '# Agent Note: 项目约定\n\nStatus: implemented\n\nIndependent: 首个项目约定\n';
+
+test('notes-coverage 快照：中文根文件、只有中文源码的目录和子目录调用都按完整路径拦截', () => {
+  const dir = makeRepoWithGate();
+  try {
+    const cwd = join(dir, 'tools');
+    // 明确打开 Git 的路径展示选项；它们都不该影响机器读取的清单和 diff。
+    execFileSync('git', ['config', 'core.quotePath', 'true'], { cwd: dir });
+    execFileSync('git', ['config', 'diff.relative', 'true'], { cwd: dir });
+    const files = { '起步.py': 'print(1)\n', '模块/入口.ts': 'export const n = 1;\n', 'app/控制 台.js': 'run();\n' };
+    const staged = commitAndCheck(dir, files, '新增中文源码');
+    const nested = gateOut(dir, [], cwd);
+    commitReal(dir, {}, '新增中文源码');
+    const range = gateOut(dir, ['--range', 'HEAD~1..HEAD'], cwd);
+    for (const { code, out } of [staged, nested, range]) {
+      assert.equal(code, 1, out);
+      for (const path of Object.keys(files)) assert.ok(out.includes(path), `${path} 未被点名：${out}`);
+      assert.doesNotMatch(out, /没被识别为受管/);
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('notes-coverage 快照：源码迁移既不能遮住旧目录漏记，也不能追认新目录里的早期文档', () => {
+  const dir = makeRepoWithGate();
+  try {
+    commitReal(dir, { 'next/guide.txt': '使用说明\n' }, '预建目录');
+    const missing = commitReal(dir, { 'old/engine.js': 'run();\n' }, '迁移前漏记');
+    renameSync(join(dir, 'old', 'engine.js'), join(dir, 'next', 'engine.js'));
+    commitReal(dir, { [DECISION]: NOTE }, '迁移并配笔记');
+    for (const args of [['--range', 'HEAD~3..HEAD'], ['--since', 'HEAD~3']]) {
+      const { code, out } = gateOut(dir, args);
+      assert.equal(code, 1, out);
+      assert.ok(out.includes(`${missing.slice(0, 7)}  迁移前漏记`), out);
+      assert.match(out, /old\/engine\.js/);
+      assert.doesNotMatch(out, /预建目录|next\/guide|迁移并配笔记/);
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('notes-coverage 快照：隐式规则取索引或各自提交，显式 --config 按仓库根解析并覆盖', () => {
+  const dir = makeRepoWithGate();
+  try {
+    const config = join(dir, RULES_PATH);
+    const managed = JSON.stringify({ managedFiles: ['pipeline.yml'] });
+    const base = commitReal(dir, { [RULES_PATH]: managed }, '纳入流程');
+    stageFiles(dir, { 'pipeline.yml': 'name: build\n' });
+    writeFileSync(config, '{}'); // 还没暂存的规则不能影响本次提交。
+    const staged = gateOut(dir);
+    const override = gateOut(dir, ['--config', RULES_PATH], join(dir, 'tools'));
+    const first = commitReal(dir, { [RULES_PATH]: managed }, '受管时漏记');
+    commitReal(dir, { [RULES_PATH]: '{}', 'pipeline.yml': 'name: test\n' }, '已移出受管');
+    const explicitRange = gateOut(dir, ['--config', RULES_PATH, '--range', `${base}..HEAD`]);
+    writeFileSync(config, '{'); // 工作区的编辑中状态不影响旧区间。
+    const history = gateOut(dir, ['--range', `${base}..${first}`]);
+    const multi = gateOut(dir, ['--since', base]);
+    for (const { code, out } of [staged, history, multi]) {
+      assert.equal(code, 1, out);
+      assert.match(out, /pipeline\.yml/);
+      assert.doesNotMatch(out, /已移出受管/);
+    }
+    for (const { code, out } of [override, explicitRange]) assert.equal(code, 0, out);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('notes-coverage 快照：每个配置的笔记根都能配笔记、引用旧笔记，根次序和 ./ 不影响结果', () => {
+  const dir = makeRepoWithGate();
+  try {
+    const custom = '决策 文档/implemented/process/2026-01-02-项目约定.md';
+    const config = JSON.stringify({ noteDirs: ['.agents/notes', './决策 文档/'] });
+    const staged = commitAndCheck(dir, { [RULES_PATH]: config, [custom]: NOTE, 'lib/board.js': 'run();\n' });
+    commitReal(dir, {}, '自定义目录配笔记');
+    const message = `后续实现\n\nNote-Ref: ${custom}`;
+    const follow = commitWithMessage(dir, { 'lib/board.js': 'run(2);\n' }, message);
+    commitReal(dir, {}, message);
+    commitReal(dir, { [RULES_PATH]: '{}', [DECISION]: NOTE, 'lib/board.js': 'run(3);\n' }, '恢复默认笔记根');
+    const range = gateOut(dir, ['--range', 'HEAD~3..HEAD']);
+    assert.equal(staged.code, 0, staged.out);
+    assert.match(staged.out, /命中 1 个受管路径，且同批带了笔记/);
+    for (const { code, out } of [follow, range]) {
+      assert.equal(code, 0, out);
+      assert.ok(out.includes(`关联既有笔记 ${custom}`), out);
+      assert.doesNotMatch(out, /没被识别为受管/);
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('notes-coverage 快照：Note-Ref 只认当时已有的笔记，不借用工作区和后续提交', () => {
+  const dir = makeRepoWithGate();
+  try {
+    const future = DECISION.replace('origin', 'renamed');
+    const oldRef = `补测试\n\nNote-Skip:\t\nNote-Ref: \u3000${DECISION}`;
+    const newRef = `提前引用\n\nNote-Skip:\nNote-Ref: ${future}`;
+    const base = commitReal(dir, { [DECISION]: NOTE }, '确立规则');
+    const valid = commitReal(dir, { 'lib/board.js': 'run(1);\n' }, oldRef);
+    const invalid = commitReal(dir, { 'lib/board.js': 'run(2);\n' }, newRef);
+    stageFiles(dir, { 'lib/board.js': 'run(3);\n' });
+    renameSync(join(dir, DECISION), join(dir, future));
+    const msg = join(dir, '.git', 'COMMIT_EDITMSG_TEST');
+    writeFileSync(msg, oldRef);
+    const stagedOld = gateOut(dir, ['--message-file', msg]);
+    writeFileSync(msg, newRef);
+    const stagedFuture = gateOut(dir, ['--message-file', msg]);
+    commitReal(dir, {}, '笔记更名');
+    const past = gateOut(dir, ['--range', `${base}..${valid}`]);
+    const multi = gateOut(dir, ['--since', base]);
+    for (const { code, out } of [stagedOld, past]) {
+      assert.equal(code, 0, out);
+      assert.ok(out.includes(`关联既有笔记 ${DECISION}`), out);
+    }
+    for (const { code, out } of [stagedFuture, multi]) {
+      assert.equal(code, 1, out);
+      assert.match(out, /Note-Ref 无效/);
+      assert.ok(out.includes(future), out);
+    }
+    assert.ok(multi.out.includes(`${invalid.slice(0, 7)}  提前引用`), multi.out);
+    assert.ok(multi.out.includes(`关联既有笔记 ${DECISION}`), multi.out);
+    assert.doesNotMatch(multi.out, /已用 Note-Skip/);
+    assert.doesNotMatch(multi.out, /  补测试/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('notes-coverage 快照：配置无效退出 2，工作区的修复和没有受管改动都不能掩盖错误', () => {
+  const dir = makeRepoWithGate();
+  try {
+    const malformed = Buffer.concat([Buffer.from('{"noteDirs":["'), Buffer.of(0xff), Buffer.from('"]}')]);
+    for (const bad of ['{', '{"noteDirs":[]}', '{"noteDirs":[""]}', malformed]) {
+      stageFiles(dir, { [RULES_PATH]: bad });
+      writeFileSync(join(dir, RULES_PATH), '{}');
+      const staged = gateOut(dir);
+      commitReal(dir, { [RULES_PATH]: bad }, '配置未完成');
+      writeFileSync(join(dir, RULES_PATH), '{}');
+      const range = gateOut(dir, ['--range', 'HEAD~1..HEAD']);
+      for (const { code, out } of [staged, range]) {
+        assert.equal(code, 2, out);
+        assert.ok(out.includes(RULES_PATH), out);
+      }
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('notes-coverage 快照：独立历史的根提交要和空树比较，不借用当前工作区笔记', () => {
+  const dir = makeRepoWithGate();
+  const git = (...args) => execFileSync('git', args, { cwd: dir, encoding: 'utf8', windowsHide: true });
+  try {
+    const base = git('rev-parse', 'HEAD').trim();
+    git('checkout', '-q', '--orphan', 'imported');
+    const missing = commitReal(dir, { 'first.py': 'print(1)\n' }, '导入源码');
+    git('checkout', '-q', '--orphan', 'documented');
+    const good = commitReal(dir, { [DECISION]: NOTE }, '导入并附笔记');
+    const rejected = gateOut(dir, ['--range', `${base}..${missing}`]);
+    const accepted = gateOut(dir, ['--range', `${base}..${good}`]);
+    assert.equal(rejected.code, 1, rejected.out);
+    assert.match(rejected.out, /first\.py/);
+    assert.equal(accepted.code, 0, accepted.out);
+    assert.match(accepted.out, /检查了 1 个提交/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('notes-coverage 快照：自动合并不重复要求笔记，合并时另改源码仍须说明', () => {
+  const dir = makeRepoWithGate();
+  const git = (...args) => execFileSync('git', args, { cwd: dir, encoding: 'utf8', stdio: 'pipe', windowsHide: true });
+  try {
+    const base = git('rev-parse', 'HEAD').trim();
+    git('checkout', '-q', '-b', 'side');
+    commitReal(dir, { 'lib/guide.js': '// 示例\n' }, '补注释\n\nNote-Skip: 只有注释');
+    git('checkout', '-q', 'main');
+    const main = commitReal(dir, { 'lib/board.js': 'run(1);\n', [DECISION]: NOTE }, '主线带笔记');
+    git('merge', '-q', '--no-ff', 'side', '-m', '自动合并');
+    const auto = gateOut(dir, ['--range', `${base}..HEAD`]);
+    assert.equal(auto.code, 0, auto.out);
+    assert.match(auto.out, /检查了 3 个提交/);
+    assert.match(auto.out, /已用 Note-Skip 放行 —— 只有注释/);
+
+    git('checkout', '-q', '-b', 'extra', main);
+    git('merge', '-q', '--no-ff', '--no-commit', 'side');
+    commitReal(dir, { 'lib/board.js': 'run(2);\n' }, '合并时另改行为');
+    const manual = gateOut(dir, ['--range', `${base}..HEAD`]);
+    assert.equal(manual.code, 1, manual.out);
+    assert.match(manual.out, /合并时另改行为/);
+    assert.match(manual.out, /lib\/board\.js/);
+    assert.doesNotMatch(manual.out, /lib\/guide\.js/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('notes-coverage 快照：空标记不能吞掉下一行，非空理由保留中文和内部空格', () => {
+  const dir = makeRepoWithGate();
+  try {
+    const base = commitReal(dir, { [DECISION]: NOTE }, '旧决定');
+    const blank = '漏填理由\n\nNote-Skip:\t\u3000  \n下一段是正文';
+    const ref = `漏填路径\n\nNote-Ref:   \n${DECISION}`;
+    const valid = '纯注释\n\nNote-Skip:\t\u3000仅更新 Git 注释  \n下一段是正文';
+    for (const [index, message] of [blank, ref, valid].entries()) {
+      const staged = commitWithMessage(dir, { 'lib/board.js': `// ${index}\n` }, message);
+      assert.equal(staged.code, message === valid ? 0 : 1, staged.out);
+      if (message === valid) assert.match(staged.out, /已用 Note-Skip 放行 —— 仅更新 Git 注释/);
+      commitReal(dir, {}, message);
+    }
+    const range = gateOut(dir, ['--range', `${base}..HEAD`]);
+    assert.equal(range.code, 1, range.out);
+    assert.match(range.out, /有 2 个提交/);
+    assert.match(range.out, /漏填理由/);
+    assert.match(range.out, /漏填路径/);
+    assert.match(range.out, /已用 Note-Skip 放行 —— 仅更新 Git 注释/);
+    assert.doesNotMatch(range.out, /下一段是正文/);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
