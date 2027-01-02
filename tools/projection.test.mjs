@@ -21,6 +21,7 @@ import {
   PROJECTION_KEY, COMMAND_NAME, emptyProjectionState, parseSwitchArg,
   isGlobalSwitch, applyProjection, mirrorPath, writeMirror, readMirror
 } from '../lib/projection.js';
+import { mountHarness } from './harness.mjs';
 
 const ROOT = fileURLToPath(new URL('..', import.meta.url));
 
@@ -119,6 +120,116 @@ test('镜像：损坏文件读成 null，不抛（显示乐观，但不崩）', 
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+function mountSwitch(stateFile) {
+  const { registered } = mountHarness({ stateFile });
+  const command = registered.commands.find(item => item.name === COMMAND_NAME);
+  assert.ok(command, '应注册开关命令');
+  return async rawInput => {
+    const result = await command.handler({ rawInput, agent: { id: 'current' } });
+    assert.equal(result.kind, 'success', result.text);
+    return result.text;
+  };
+}
+
+test('镜像：global.json 作状态文件，启动、命令写入和重载都保留完整状态', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'an-mirror-state-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const file = join(dir, 'global.json');
+  const initial = { version: 1, global: true, pluginVersion: '1.2.3', sessions: { other: false } };
+  writeFileSync(file, JSON.stringify(initial));
+  const run = mountSwitch(file);
+  assert.deepEqual(JSON.parse(readFileSync(file, 'utf8')), initial, '启动同步也不能覆盖状态');
+  await run('off --global');
+  await run('on');
+  const status = await mountSwitch(file)('status');
+  assert.match(status, /全局默认: 关/);
+  assert.match(status, /本会话\s*: 开/);
+  assert.notEqual(mirrorPath(file), file);
+  assert.equal(readMirror(file), false);
+  assert.deepEqual(JSON.parse(readFileSync(file, 'utf8')), {
+    ...initial, global: false, sessions: { other: false, current: true }
+  });
+});
+
+test('镜像：同目录的不同自定义文件各自读回，互不覆盖', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'an-mirror-custom-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const files = ['state.json', '项目', '项目.json'].map(name => join(dir, name));
+  writeMirror(files[0], true);
+  writeMirror(files[1], false);
+  writeMirror(files[2], null);
+  assert.deepEqual(files.map(readMirror), [true, false, null]);
+  writeMirror(files[2], true);
+  writeMirror(files[0], null);
+  assert.deepEqual(files.map(readMirror), [null, false, true]);
+});
+
+test('镜像：新位置被其他状态占用时，不能改写或读作镜像', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'an-mirror-occupied-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const file = join(dir, 'custom.json');
+  const occupied = mirrorPath(file);
+  await mountSwitch(occupied)('off --global');
+  const original = readFileSync(occupied, 'utf8');
+  await mountSwitch(file)('on --global');
+  assert.equal(readFileSync(occupied, 'utf8'), original);
+  assert.equal(readMirror(file), null);
+  assert.match(await mountSwitch(file)('status'), /全局默认: 开/);
+});
+
+test('镜像：先有镜像再用作状态，同值命令也必须真正保存', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'an-mirror-adopt-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const file = join(dir, 'custom.json');
+  const original = mountSwitch(file);
+  await original('off --global');
+  const adopted = mirrorPath(file);
+  const custom = mountSwitch(adopted);
+  assert.match(await custom('status'), /全局默认: 未设置/);
+  assert.doesNotMatch(await custom('off --global'), /原本就是该值/);
+  await original('on --global');
+  assert.deepEqual(JSON.parse(readFileSync(adopted, 'utf8')), { version: 1, global: false, sessions: {} });
+  assert.match(await mountSwitch(adopted)('status'), /全局默认: 关/);
+});
+
+test('镜像：不能把尚未创建的自定义状态文件当作目录', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'an-mirror-dir-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const file = join(dir, '.agent-notes-mirrors');
+  await mountSwitch(file)('off --global');
+  assert.equal(JSON.parse(readFileSync(file, 'utf8')).global, false);
+  assert.match(await mountSwitch(file)('status'), /全局默认: 关/);
+});
+
+test('镜像：默认路径兼容旧接口，同目录改用 global.json 作状态后两者仍隔离', async t => {
+  const home = mkdtempSync(join(tmpdir(), 'an-mirror-home-'));
+  const previous = process.env.DSH_HOME;
+  t.after(() => {
+    if (previous === undefined) delete process.env.DSH_HOME;
+    else process.env.DSH_HOME = previous;
+    rmSync(home, { recursive: true, force: true });
+  });
+  process.env.DSH_HOME = home;
+  const legacy = join(home, 'agent-notes', 'global.json');
+  assert.equal(mirrorPath(), legacy);
+  await mountSwitch()('off --global');
+  assert.equal(readMirror(), false);
+  const custom = mountSwitch(legacy);
+  assert.match(await custom('status'), /全局默认: 未设置/, '不能把默认镜像当成自定义状态载入');
+  await custom('on --global');
+  await custom('off');
+  assert.equal(readMirror(), false, '旧位置被占用后，默认视图不应改读自定义状态');
+  const defaults = mountSwitch();
+  assert.notEqual(mirrorPath(), legacy, '默认镜像应避开已投入使用的状态文件');
+  assert.deepEqual(JSON.parse(readFileSync(mirrorPath(), 'utf8')), { global: false });
+  await defaults('reset --global');
+  assert.equal(readMirror(), null);
+  assert.equal(readMirror(legacy), true);
+  const status = await mountSwitch(legacy)('status');
+  assert.match(status, /全局默认: 开/);
+  assert.match(status, /本会话\s*: 关/);
 });
 
 test('客户端 bundle：信封契约（id 必须等于包名）', () => {
