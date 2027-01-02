@@ -10,12 +10,13 @@
  */
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import fs, { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 
 import { buildPlan, resolveLayout } from './configure-notes-gate.mjs';
+import { applyPlan } from '../lib/skill-plan.js';
 import { inspectProjectSkillCopy, syncProjectSkillCopy } from '../lib/project-skill.js';
 
 const ROOT = join(import.meta.dirname, '..');
@@ -228,6 +229,67 @@ test('force 拆成两类：--force-vendored 不会碰与当前版本不同的工
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+function toolsProject(t) {
+  const dir = fixture();
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const tools = join(dir, 'tools');
+  mkdirSync(tools);
+  const first = join(tools, 'notes-coverage.mjs');
+  const last = join(tools, 'notes-supersession.mjs');
+  writeFileSync(first, '原覆盖检查');
+  return { dir, tools, first, last };
+}
+
+test('安装工具：提交前复查旧内容，保留计划外修改并撤回前面的安装', t => {
+  const { dir, first, last } = toolsProject(t);
+  writeFileSync(last, '旧检查');
+  fs.chmodSync(first, 0o751);
+  const mode = fs.statSync(first).mode & 0o777;
+  const before = fs.readdirSync(dir, { recursive: true }).sort();
+  const { files } = buildPlan(dir, { withTools: true, forceTools: true });
+  const rename = fs.renameSync;
+  let edited = false;
+  t.mock.method(fs, 'renameSync', (from, to) => {
+    rename(from, to);
+    if (to === first && !edited) {
+      edited = true;
+      writeFileSync(last, '用户刚修改');
+    }
+  });
+  assert.throws(() => applyPlan(dir, files), /发生变化.*重新预览/);
+  assert.equal(readFileSync(first, 'utf8'), '原覆盖检查');
+  assert.equal(fs.statSync(first).mode & 0o777, mode);
+  assert.equal(readFileSync(last, 'utf8'), '用户刚修改');
+  assert.deepEqual(fs.readdirSync(dir, { recursive: true }).sort(), before);
+});
+
+test('安装工具：新路径独占提交，恢复失败须保留可定位的原文件并继续撤回其他项', t => {
+  const { dir, tools, first, last } = toolsProject(t);
+  const { files } = buildPlan(dir, { withTools: true, forceTools: true });
+  const link = fs.linkSync;
+  const rename = fs.renameSync;
+  t.mock.method(fs, 'linkSync', (from, to) => {
+    if (to === last) writeFileSync(to, '用户刚新建', { flag: 'wx' });
+    return link(from, to); // 复查与提交之间同名文件出现，触发真实的 EEXIST。
+  });
+  t.mock.method(fs, 'renameSync', (from, to) => {
+    if (to === first && existsSync(last)) return rename(from, join(dir, 'missing', 'restore'));
+    return rename(from, to);
+  });
+  assert.throws(() => applyPlan(dir, files), error => {
+    assert.match(error.message, /EEXIST/);
+    assert.match(error.message, /恢复.*失败.*ENOENT/);
+    const [work] = fs.readdirSync(tools).filter(name => name.startsWith('.an-skill-sync-'));
+    const backup = join(tools, work, 'notes-coverage.mjs.bak');
+    assert.ok(error.message.includes(backup));
+    assert.equal(readFileSync(backup, 'utf8'), '原覆盖检查');
+    return true;
+  });
+  assert.equal(readFileSync(last, 'utf8'), '用户刚新建');
+  assert.deepEqual(fs.readdirSync(join(dir, '.agents')), ['notes']);
+  assert.ok(existsSync(join(dir, '.agents', 'notes', 'implemented')));
 });
 
 test('被跳过的文件必须在输出里逐条出现（否则 --check 的「已是最新」是假绿）', () => {

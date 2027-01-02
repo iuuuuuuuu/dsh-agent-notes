@@ -7,7 +7,7 @@
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import fs, { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 
@@ -167,6 +167,67 @@ test('project-skill: 原始格式脚本需要补丁，不把本地正文、模�
     assert.match(buildDriftHint(after), /保留/);
     assert.deepEqual(syncProjectSkillCopy(dir).written, [], '仅有本地分叉时不写');
   } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('project-skill: 写到一半超出配额，不截断旧脚本、不把残片保护成分叉', t => {
+  const { dir, target } = makeProject();
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const rel = `scripts/${GATES.format}`;
+  const file = join(target, rel);
+  const patched = readFileSync(file);
+  const original = readFileSync(join(BUNDLED_SKILL_DIR, rel));
+  writeFileSync(file, original);
+  fs.chmodSync(file, 0o751);
+  const mode = fs.statSync(file).mode & 0o777;
+  const before = fs.readdirSync(dir, { recursive: true }).sort();
+  // 真写部分字节后报错，不依赖执行机器的磁盘余量、umask 或进程配额。
+  const fault = t.mock.method(fs, 'writeFileSync', (path, bytes, options) => {
+    if (!patched.equals(bytes)) return writeFileSync(path, bytes, options);
+    writeFileSync(path, bytes.subarray(0, 1024), options);
+    throw Object.assign(new Error('EFBIG'), { code: 'EFBIG' });
+  });
+  assert.throws(() => syncProjectSkillCopy(dir), { code: 'EFBIG' });
+  fault.mock.restore();
+  assert.ok(readFileSync(file).equals(original));
+  assert.equal(fs.statSync(file).mode & 0o777, mode);
+  assert.deepEqual(fs.readdirSync(dir, { recursive: true }).sort(), before);
+  assert.deepEqual(syncProjectSkillCopy(dir).written, [rel]);
+  assert.ok(readFileSync(file).equals(patched));
+  assert.equal(fs.statSync(file).mode & 0o777, mode);
+  assert.deepEqual(fs.readdirSync(dir, { recursive: true }).sort(), before);
+});
+
+test('project-skill: 末项提交失败还原旧脚本，撤回新增文件和目录，保留分叉', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'an-partial-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const skill = join(dir, '.agents', 'skills', 'write-notes-like-deepseek');
+  const scripts = join(skill, 'scripts');
+  mkdirSync(scripts, { recursive: true });
+  const script = join(scripts, GATES.format);
+  const original = readFileSync(join(BUNDLED_SKILL_DIR, 'scripts', GATES.format));
+  writeFileSync(script, original);
+  const fork = join(scripts, GATES.tree);
+  writeFileSync(fork, '本地校验');
+  const before = fs.readdirSync(dir, { recursive: true }).sort();
+  const preview = syncProjectSkillCopy(dir, { dryRun: true });
+  const last = join(skill, preview.written.at(-1));
+  const link = fs.linkSync;
+  const fault = t.mock.method(fs, 'linkSync', (from, to) => {
+    if (to !== last) return link(from, to);
+    assert.ok(existsSync(join(skill, 'SKILL.md')));
+    assert.match(readFileSync(script, 'utf8'), /blankInlineCode/);
+    throw Object.assign(new Error('EACCES'), { code: 'EACCES' });
+  });
+  assert.throws(() => syncProjectSkillCopy(dir), { code: 'EACCES' });
+  fault.mock.restore();
+  assert.deepEqual(fs.readdirSync(dir, { recursive: true }).sort(), before);
+  assert.ok(readFileSync(script).equals(original));
+  assert.equal(readFileSync(fork, 'utf8'), '本地校验');
+  assert.equal(projectUsesNotes(dir), false);
+  assert.deepEqual(syncProjectSkillCopy(dir), preview);
+  assert.equal(projectUsesNotes(dir), true);
+  assert.equal(readFileSync(fork, 'utf8'), '本地校验');
+  assert.deepEqual(syncProjectSkillCopy(dir).written, []);
 });
 
 test('格式门禁：单锚点漂移时不启动脚本，项目同步的完整补丁可正常执行', async () => {
