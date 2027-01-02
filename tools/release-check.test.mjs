@@ -137,6 +137,18 @@ test('release: package-lock.json 的版本必须与 package.json 一致', () => 
     `版本一致时不得报 lock 错，实际：${inSync.errors.join('; ')}`);
 });
 
+test('release: 锁文件顶层一致但根包版本滞后也必须报错', () => {
+  const lock = {
+    version: CURRENT_VERSION, lockfileVersion: 3,
+    packages: { '': { version: '0.0.0' }, 'node_modules/sub': { version: '0.0.0' } }
+  };
+  const { errors } = withEdits({ changelog: FIXTURE_CHANGELOG, lock });
+  assert.equal(errors.length, 1);
+  assert.match(errors[0], /package-lock\.json.*根包.*0\.0\.0/);
+  lock.packages[''].version = CURRENT_VERSION;
+  assert.deepEqual(withEdits({ changelog: FIXTURE_CHANGELOG, lock }).errors, [], '传递依赖不必与根包同版');
+});
+
 test('release: lock 没有顶层 version 字段时必须报错（缺失不等于恰好不相等）', () => {
   /* 这条判据长期没有用例：变异普查把「缺少顶层 version 字段」那句 `errors.push`
      换成 `void 0` 之后，整个用例文件仍然全绿 —— 也就是说那条分支此前是纯装饰。
@@ -197,6 +209,21 @@ test('release: 版本号没有对应段时必须报错', () => {
     new RegExp(`${MISSING.replace(/\./g, '\\.')}.*没有对应段|没有对应段`),
     '必须点明缺哪个版本');
 });
+
+const PENDING_SECTION = '## [Unreleased]\n\n- 待发布。\n\n';
+const CURRENT_SECTION = `## [${CURRENT_VERSION}] - 2026-10-18\n\n- 当前版本。\n\n`;
+for (const [problem, changelog, diagnostic] of [
+  ['当前版本只出现在旧段', '## [99.98.97] - 2026-10-19\n\n- 下一版。\n\n' + CURRENT_SECTION, /首个已发布段/],
+  ['未发布段重复', PENDING_SECTION + PENDING_SECTION + CURRENT_SECTION, /Unreleased.*一次/],
+  ['未发布段错位', CURRENT_SECTION + PENDING_SECTION, /Unreleased.*最前/],
+  ['未发布段带日期', '## [Unreleased] - 2026-10-19\n\n- 待发布。\n\n' + CURRENT_SECTION, /Unreleased.*日期/]
+]) {
+  test(`release: ${problem}必须报错`, () => {
+    const { errors } = withEdits({ changelog });
+    assert.equal(errors.length, 1);
+    assert.match(errors[0], diagnostic);
+  });
+}
 
 test('release: 同一版本出现两次必须报错', () => {
   /* 语义化版本不允许复用同一个版本号 —— 复用意味着两批不同的内容
@@ -476,6 +503,8 @@ test('release: 旧锁文件、无效日志、清单漏掉新增文件都不能�
   write('package-lock.json', lockBackup);
   write('CHANGELOG.md', '# 缺少版本段\n');
   assert.match(prepare('sync', 1), /没有对应段/);
+  write('CHANGELOG.md', FIXTURE_CHANGELOG.replace('## [Unreleased]', '## [Unreleased] - 2026-10-19'));
+  assert.match(prepare('sync', 1), /Unreleased.*日期/);
   write('CHANGELOG.md', FIXTURE_CHANGELOG);
   const manifest = JSON.parse(read('tools/upstream-manifest.json'));
   delete manifest.files['new.md'];

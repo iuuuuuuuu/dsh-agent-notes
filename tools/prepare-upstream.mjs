@@ -81,16 +81,11 @@ function main([mode, output, ...rest]) {
   if (!/^[a-f0-9]{40}$/.test(ref) || ref !== manifest.ref) {
     throw new Error('上游提交与清单必须指向同一个固定 commit');
   }
-  const { errors, version } = verifyRelease();
+  const { errors } = verifyRelease();
   if (errors.length) throw new Error(errors.join('；'));
   const log = read('CHANGELOG.md');
   const sections = parseChangelog(log);
   const pending = sections[0]?.version === 'Unreleased';
-  if (sections[pending ? 1 : 0]?.version !== version
-      || sections.slice(1).some((s) => s.version === 'Unreleased')
-      || (pending && sections[0].date !== null)) {
-    throw new Error('CHANGELOG.md 顶部必须是可选的未发布段及当前版本段');
-  }
   const entry = `- 同步内置决策笔记技能至上游提交 \`${ref}\`。`;
   const base = git('rev-parse', 'HEAD').trim();
   const message = `chore(sync): 同步内置决策笔记技能至 ${ref}\n\n基线：${base}\n\nNote-Ref: ${NOTE}\n`;
